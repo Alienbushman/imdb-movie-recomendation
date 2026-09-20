@@ -17,12 +17,7 @@ from app.services.candidates import (
     load_crew_for_rated_titles,
 )
 from app.services.dismissed import get_dismissed_ids
-from app.services.ingest import (
-    get_seen_imdb_ids,
-    load_seen_ledger,
-    load_watchlist,
-    merge_seen_ledger,
-)
+from app.services.ingest import get_seen_imdb_ids, load_watchlist
 from app.services.model import load_taste_model, train_taste_model
 from app.services.recommend import build_recommendations
 from app.services.scrape import fetch_imdb_ratings_csv, save_ratings_csv
@@ -148,7 +143,7 @@ def run_pipeline(
             titles = load_watchlist(csv_content=csv_content)
         else:
             titles = load_watchlist()
-        seen_ids = merge_seen_ledger(get_seen_imdb_ids(titles))
+        seen_ids = get_seen_imdb_ids(titles)
 
         # Merge dismissed into exclusion set so candidates are skipped before scoring
         dismissed = get_dismissed_ids()
@@ -367,11 +362,7 @@ def get_recommendations_from_db(
         rated_titles = load_rated_titles()
         _state["titles"] = rated_titles  # cache so subsequent GET requests skip the DB read
 
-    # Read the ledger from disk rather than trusting in-process state: _state is
-    # empty on a cold start, so a freshly restarted process would exclude
-    # nothing and happily recommend films the user has already rated. It also
-    # goes stale the moment the ledger grows.
-    seen_ids = load_seen_ledger() | (_state["seen_ids"] or set())
+    seen_ids = _state["seen_ids"] if _state["seen_ids"] is not None else set()
 
     if model is None:
         loaded = load_taste_model()
@@ -496,19 +487,13 @@ def get_recommendations_from_db(
     )
 
 
-def ensure_datasets(force: bool = False) -> str:
-    """Download IMDB datasets. Returns status message.
-
-    Args:
-        force: re-download files already on disk. Required for a genuine
-            refresh — without it every existing file is skipped.
-    """
-    logger.info("Ensuring IMDB datasets are present (force=%s)", force)
+def ensure_datasets() -> str:
+    """Download IMDB datasets if not present. Returns status message."""
+    logger.info("Ensuring IMDB datasets are present")
     t0 = time.perf_counter()
-    download_datasets(force=force)
-    elapsed = time.perf_counter() - t0
-    logger.info("Dataset check completed in %.2fs", elapsed)
-    return f"Datasets refreshed in {elapsed:.1f}s." if force else "Datasets ready."
+    download_datasets()
+    logger.info("Dataset check completed in %.2fs", time.perf_counter() - t0)
+    return "Datasets ready."
 
 
 def get_pipeline_status() -> PipelineStatus:
