@@ -19,6 +19,8 @@ data/cache/
 data/datasets/
 data/taste_model.pkl
 data/dismissed.json
+data/dismissed_metadata.json
+data/feedback.json
 data/watchlist.csv
 data/watchlist_saved.json
 data/watchlist_saved_metadata.json

@@ -1,0 +1,126 @@
+# Operator contract
+
+The API serves one owner's recommendations on a public website. Visitors read
+them; only the operator may change anything or start work. This page is the
+contract for whoever deploys the API and for clients that drive it (the
+imdb-web frontend reads it).
+
+## Settings
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `IMDB_OPERATOR_TOKEN` | unset | The operator token. At least 24 characters after trimming whitespace. Unset, blank or shorter means operator actions are **disabled** on this deployment. |
+| `IMDB_RETRAIN_COOLDOWN_S` | `900` | Minimum seconds between heavy pipeline runs (see below). `0` turns the cooldown off. A value that is not a whole number >= 0 is ignored with a warning, and 900 applies. |
+
+Both are read from the API process's environment whenever they are needed, not
+cached at startup. On a deployment, set them in the API container's environment
+and restart the container. Generate a token with:
+
+```bash
+python -c "import secrets; print(secrets.token_urlsafe(32))"
+```
+
+The API never logs the token, never echoes it, and never reports it. Keep it
+out of URLs (query strings end up in access logs) and out of git.
+
+## The gate fails closed
+
+Without a usable `IMDB_OPERATOR_TOKEN`, every gated route answers **403**
+`{"detail": "operator actions are disabled on this deployment"}`, even when the
+request carries a token. Deploying this build before the token is configured
+therefore disables every operator action, while everything visitors read keeps
+working. The startup log says which case applies (`... is not set`, `... is
+shorter than 24 characters`, or `operator actions enabled`).
+
+## Sending the token
+
+Either header works; send one of them:
+
+```
+X-Operator-Token: <token>
+Authorization: Bearer <token>
+```
+
+The `Bearer` scheme name is case-insensitive.
+
+## Gated routes
+
+Every non-GET route except `POST /api/v1/recommendations/filter`:
+
+| Method | Route |
+|---|---|
+| POST | `/api/v1/download-datasets` |
+| POST | `/api/v1/recommendations` |
+| POST | `/api/v1/recommendations/start` |
+| POST | `/api/v1/upload-watchlist` |
+| POST, DELETE | `/api/v1/dismiss/{imdb_id}` |
+| POST, DELETE | `/api/v1/watchlist/{imdb_id}` |
+| POST, DELETE | `/api/v1/feedback/{imdb_id}` |
+
+Plus `GET /api/v1/operator/check`, which only validates the token.
+
+## Status codes
+
+| Code | When | What a client should do |
+|---|---|---|
+| 204 | `GET /api/v1/operator/check` with a valid token | Store the token; show operator controls. |
+| 401 | Gate enabled, token missing or wrong (`WWW-Authenticate: Bearer`) | Ask for the token again. |
+| 403 | Operator actions are disabled on this deployment | Hide operator controls; no token will help. |
+| 409 | A pipeline run (sync or async) is already in progress; or, on a read route, nothing has been generated yet | Poll `GET /api/v1/status` until `pipeline_running` is false; for reads, show "not generated yet". |
+| 429 | A heavy run inside the cooldown; `Retry-After: <seconds>` (an integer, at least 1) | Wait `Retry-After` seconds before retrying. |
+
+The gate runs before the route itself, so 403 and 401 come first. Among the
+pipeline answers, 409 (busy) wins over 429 (cooldown).
+
+## `GET /api/v1/operator/check`
+
+Changes nothing. **204** with an empty body (and `Cache-Control: no-store`) when
+the token is valid, **401** when it is missing or wrong, **403** when operator
+actions are disabled. Use it to validate a token before storing it.
+
+## `operator_enabled` in `GET /api/v1/status`
+
+`GET /api/v1/status` is public and includes `"operator_enabled": true|false`:
+whether a usable token is configured on this deployment. It says nothing about
+the token itself. A client can hide operator controls when it is false.
+
+## Public routes
+
+- Every `GET` route.
+- `POST /api/v1/recommendations/filter`, on purpose: it is how visitors read
+  recommendations. It only queries the scored results of the last run, writes
+  nothing and never starts the pipeline.
+
+Public reads never start work. `POST /api/v1/recommendations/filter` and
+`GET /api/v1/recommendations/{movies,series,anime}` answer **409** with a detail
+starting `No scored results available.` when nothing has been generated yet.
+A client must not react to that 409 by starting a run on a visitor's behalf;
+that needs the token.
+
+## Pipeline runs: single flight and cooldown
+
+- `POST /api/v1/recommendations` (synchronous) and
+  `POST /api/v1/recommendations/start` (asynchronous, 202) share one run slot.
+  While any run is in progress, both answer **409** at once instead of waiting.
+- A **heavy** run is one with `retrain=true`, `force=true` or an `imdb_url`
+  parameter (even an empty one). A heavy request within
+  `IMDB_RETRAIN_COOLDOWN_S` seconds of the last *accepted* heavy run answers
+  **429** with `Retry-After`. The time is recorded when a run is accepted, so a
+  run that later fails still counts. It is kept in memory: a restart clears it.
+- A plain run (none of those parameters) is never throttled; when results
+  exist it just returns them.
+
+## After deploying a language-rules change
+
+Candidate titles carry the original language inferred from IMDb's `title.akas`.
+When those rules change (`_LANG_RULES_VERSION` in `app/services/candidates.py`),
+the candidate cache built under the old rules is deleted at the next startup
+and rebuilt by the next run. The scored results visitors see keep the old
+labels until then, so an operator should start one forced run:
+
+```bash
+curl -X POST -H "X-Operator-Token: $IMDB_OPERATOR_TOKEN" \
+  "https://<host>/imdb/api/v1/recommendations/start?force=true"
+```
+
+Then poll `GET /imdb/api/v1/status` until `pipeline_running` is false.

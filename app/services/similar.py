@@ -10,6 +10,7 @@ import json
 import logging
 import sqlite3
 
+from app.core.config import PROJECT_ROOT, get_settings
 from app.models.schemas import (
     CandidateTitle,
     RecommendationFilters,
@@ -234,7 +235,9 @@ def find_similar(
         rated_titles = _state.get("titles") or []
         rated_match = next((rt for rt in rated_titles if rt.imdb_id == imdb_id), None)
         if rated_match is None:
-            from app.core.config import PROJECT_ROOT, get_settings
+            # get_settings must stay a module-level import: importing it here made
+            # it local to the whole function, so the get_settings() call after this
+            # branch raised UnboundLocalError (HTTP 500) for every seed in the DB.
             from app.services.ingest import load_watchlist
 
             settings = get_settings()

@@ -14,9 +14,11 @@ IMDB dataset files (stored in ``data/datasets/``):
 - ``title.crew.tsv.gz``        — director and writer IDs per title
 
 Cache invalidation: delete ``data/cache/imdb_candidates.json`` after any change
-that adds or renames fields on ``CandidateTitle``. The cache is not self-invalidating;
-``invalidate_stale_cache()`` checks for a known set of required fields and deletes
-the cache automatically if they are missing (called at server startup).
+that adds or renames fields on ``CandidateTitle``. ``invalidate_stale_cache()``
+(called at server startup) deletes the cache automatically when a known set of
+required fields is missing, or when ``imdb_candidates.meta.json`` beside it does not
+record the current ``_LANG_RULES_VERSION``. Bump that version whenever the
+language-inference rules change, so cached titles are re-labelled.
 
 Key functions:
 - ``download_datasets`` — fetch all six TSV files from datasets.imdbws.com
@@ -27,7 +29,9 @@ Key functions:
 import gc
 import json
 import logging
+import re
 import subprocess
+import threading
 import time
 from pathlib import Path
 
@@ -196,6 +200,7 @@ _AMBIGUOUS_REGIONS: frozenset[str] = frozenset(
         "CA",  # English and French
         "NG",  # Hausa, Yoruba, Igbo, English, ...
         "ZW",  # Shona, Ndebele, English, ...
+        "AE",  # lists most foreign films under their original title, not in Arabic
     }
 )
 
@@ -213,6 +218,13 @@ _ENGLISH_REGIONS: frozenset[str] = frozenset(
         "XWW",
     }
 )
+
+# Version of the language-inference rules in _load_language_data. Recorded in
+# imdb_candidates.meta.json by _save_cache; invalidate_stale_cache() drops a
+# candidate cache recorded under any other version (or none), because cached
+# titles keep the language they were labelled with when the cache was built.
+_LANG_RULES_VERSION = 2
+_CACHE_META_NAME = "imdb_candidates.meta.json"
 
 # Rows per chunk when streaming large TSV files. 500K rows keeps each chunk
 # under ~100 MB in memory while scanning title.principals (100M+ rows total).
@@ -324,11 +336,33 @@ def _load_cache() -> list[dict] | None:
     return None
 
 
+def _cache_meta_path() -> Path:
+    return _cache_path().with_name(_CACHE_META_NAME)
+
+
 def _save_cache(data: list[dict]) -> None:
     path = _cache_path()
     with open(path, "w") as f:
         json.dump(data, f)
+    # Written after the cache: a crash in between leaves a cache without a meta
+    # file, which invalidate_stale_cache() rebuilds rather than trusts.
+    _cache_meta_path().write_text(json.dumps({"lang_rules": _LANG_RULES_VERSION}))
     logger.info("Cached %d candidates to %s", len(data), path)
+
+
+def _cached_lang_rules_version() -> int | None:
+    """The language-rules version recorded beside the cache, or None if unknown."""
+    try:
+        meta = json.loads(_cache_meta_path().read_text())
+    except (OSError, ValueError):
+        return None
+    version = meta.get("lang_rules") if isinstance(meta, dict) else None
+    return version if isinstance(version, int) else None
+
+
+def _delete_cache(path: Path) -> None:
+    path.unlink(missing_ok=True)
+    _cache_meta_path().unlink(missing_ok=True)
 
 
 _REQUIRED_CACHE_FIELDS = {
@@ -366,16 +400,28 @@ def _attach_tmdb_keywords(candidates: list[CandidateTitle]) -> int:
 
 
 def invalidate_stale_cache() -> bool:
-    """Delete the candidate cache if it's missing required fields.
+    """Delete the candidate cache if it is stale.
 
-    Reads only the first 16 KB to inspect the first object — avoids loading
-    hundreds of MB just to check a single entry's keys.
+    Stale means built under other language rules (``imdb_candidates.meta.json``
+    missing, unreadable or recording a version other than ``_LANG_RULES_VERSION``),
+    missing required fields, or corrupt. Reads only the first 16 KB to inspect
+    the first object — avoids loading hundreds of MB just to check a single
+    entry's keys.
 
     Returns True if the cache was deleted, False if it was already up to date or absent.
     """
     path = _cache_path()
     if not path.exists():
         return False
+    rules = _cached_lang_rules_version()
+    if rules != _LANG_RULES_VERSION:
+        _delete_cache(path)
+        logger.info(
+            "Deleted candidate cache built by language rules %s (current: %d)",
+            rules if rules is not None else "of unknown version",
+            _LANG_RULES_VERSION,
+        )
+        return True
     try:
         with open(path) as f:
             chunk = f.read(16384)
@@ -385,11 +431,11 @@ def invalidate_stale_cache() -> bool:
         first, _ = json.JSONDecoder().raw_decode(chunk, start)
         missing = _REQUIRED_CACHE_FIELDS - set(first.keys())
         if missing:
-            path.unlink()
+            _delete_cache(path)
             logger.info("Deleted stale candidate cache (missing fields: %s)", sorted(missing))
             return True
     except (json.JSONDecodeError, ValueError, KeyError):
-        path.unlink()
+        _delete_cache(path)
         logger.info("Deleted corrupt candidate cache")
         return True
     return False
@@ -603,6 +649,35 @@ def _detect_script_language(title: str) -> str | None:
     return None
 
 
+def _norm_title(title: object) -> str:
+    """Casefolded title with punctuation, spacing and underscores removed."""
+    return re.sub(r"[\W_]+", "", title.casefold()) if isinstance(title, str) else ""
+
+
+def _probably_non_english(original: str | None, primary: str | None) -> bool:
+    """The gate for steps 2b and 3: a non-ASCII original title, or an original
+    title that differs from the primary (English) title, ignoring case."""
+    original = original or ""
+    primary = primary or ""
+    return any(ord(c) > 127 for c in original) or bool(
+        original and primary and original.lower() != primary.lower()
+    )
+
+
+def _mostly_katakana(title: object) -> bool:
+    """Whether at least half of the title's kana and CJK characters are katakana.
+
+    Such a Japanese release title is usually a transliteration of a foreign
+    title (tt0118799 Life Is Beautiful is listed in JP in katakana), so it is
+    evidence of a Japanese release, not of Japanese production.
+    """
+    if not isinstance(title, str):
+        return False
+    cjk = [c for c in title if 0x3040 <= ord(c) <= 0x30FF or 0x4E00 <= ord(c) <= 0x9FFF]
+    katakana = [c for c in cjk if 0x30A0 <= ord(c) <= 0x30FF]
+    return bool(cjk) and len(katakana) / len(cjk) >= 0.5
+
+
 def _load_language_data(
     title_ids: set[str],
     original_titles: dict[str, str] | None = None,
@@ -710,6 +785,40 @@ def _load_language_data(
         )
         lang_by_title.update(step2a)
 
+    # Step 2b: the producing country usually lists the title under its original
+    # title, while the isOriginalTitle=1 row often carries neither region nor
+    # language (tt0118799: IT "La vita è bella", language \N). For titles that pass
+    # the step-3 gate, count the distinct regions whose aka title equals the
+    # original title (ignoring case, spacing and punctuation), skipping rows whose
+    # explicit language contradicts the region's language. A unique top language
+    # wins; a tie goes to its single non-English member if there is exactly one,
+    # and is otherwise left to the later steps.
+    remaining = title_ids - lang_by_title.keys()
+    if remaining and original_titles:
+        orig_norm: dict[str, str] = {}
+        for tid in remaining:
+            orig = original_titles.get(tid)
+            if _probably_non_english(orig, (primary_titles or {}).get(tid)):
+                normalized = _norm_title(orig)
+                if normalized:
+                    orig_norm[tid] = normalized
+        if orig_norm:
+            matches = akas[akas["titleId"].isin(orig_norm.keys()) & akas["_region_lang"].notna()]
+            matches = matches[
+                matches["_lang"].isna() | (matches["_lang"] == matches["_region_lang"])
+            ]
+            matches = matches[
+                matches["title"].map(_norm_title) == matches["titleId"].map(orig_norm)
+            ]
+            for tid, group in matches.groupby("titleId"):
+                counts = group.drop_duplicates("region")["_region_lang"].value_counts()
+                top = counts[counts == counts.iloc[0]].index.tolist()
+                if len(top) > 1:
+                    non_english = [lang for lang in top if lang != "English"]
+                    top = non_english if len(non_english) == 1 else top
+                if len(top) == 1:
+                    lang_by_title[str(tid)] = str(top[0])
+
     # Step 2.5: script detection from originalTitle in basics (kana/hangul/Arabic/Thai/Hebrew)
     remaining = title_ids - lang_by_title.keys()
     if remaining and original_titles:
@@ -729,16 +838,20 @@ def _load_language_data(
     # and is all-ASCII, so it skips step 3 and falls through to step 4 (mode, English).
     #
     # Each (titleId, lang) pair is scored:
-    #   +2 if the akas title's script matches the explicit language (e.g. katakana → Japanese)
+    #   +2 if the akas title's script matches the explicit language (e.g. kana → Japanese),
+    #      except for a mostly-katakana title: that is a transliterated foreign title
     #   +1 if the region's expected language matches the explicit language (region-confirmed)
+    # A tie or an all-zero score leaves the title to step 4 instead of picking the
+    # alphabetically first language.
     remaining = title_ids - lang_by_title.keys()
     if remaining:
-        non_english_origin: set[str] = set()
-        for tid in remaining:
-            orig = (original_titles or {}).get(tid) or ""
-            prim = (primary_titles or {}).get(tid) or ""
-            if any(ord(c) > 127 for c in orig) or (orig and prim and orig.lower() != prim.lower()):
-                non_english_origin.add(tid)
+        non_english_origin: set[str] = {
+            tid
+            for tid in remaining
+            if _probably_non_english(
+                (original_titles or {}).get(tid), (primary_titles or {}).get(tid)
+            )
+        }
 
         if non_english_origin:
             cands = akas[
@@ -752,13 +865,19 @@ def _load_language_data(
                 )
                 # +1 for region-language consistency, +2 for script confirmation
                 cands["_score"] = (cands["_region_lang"] == cands["_lang"]).astype(int)
-                cands.loc[cands["_script"] == cands["_lang"], "_score"] += 2
+                script_confirmed = (cands["_script"] == cands["_lang"]) & ~cands["title"].map(
+                    _mostly_katakana
+                ).astype(bool)
+                cands.loc[script_confirmed, "_score"] += 2
 
-                def _best_lang(group: "pd.DataFrame") -> str:
+                def _best_lang(group: "pd.DataFrame") -> str | None:
                     totals = group.groupby("_lang")["_score"].sum()
-                    return str(totals.idxmax())
+                    best = totals[totals == totals.max()]
+                    if len(best) != 1 or totals.max() <= 0:
+                        return None
+                    return str(best.index[0])
 
-                step3 = cands.groupby("titleId").apply(_best_lang).to_dict()
+                step3 = cands.groupby("titleId").apply(_best_lang).dropna().to_dict()
                 lang_by_title.update(step3)
 
     # Step 4: full mode fallback — last resort, same as prior behaviour
@@ -843,6 +962,56 @@ def load_crew_for_rated_titles(
         len(cinematographers_by_title),
     )
     return actors_by_title, composers_by_title, cinematographers_by_title
+
+
+RatedCrew = tuple[RatedPersonData, RatedPersonData, RatedPersonData]
+
+# Memo for load_crew_for_rated_titles_cached: (key, result) of the latest load.
+_crew_memo_lock = threading.Lock()
+_crew_memo: tuple[tuple, RatedCrew] | None = None
+
+
+def _file_signature(path: Path) -> tuple[str, int, int] | None:
+    """(path, mtime_ns, size) of a file, or None if it cannot be read."""
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return str(path), st.st_mtime_ns, st.st_size
+
+
+def load_crew_for_rated_titles_cached(rated_ids: list[str]) -> RatedCrew:
+    """``load_crew_for_rated_titles`` memoised for GET /profile.
+
+    The uncached call streams title.principals (~760 MB gz) and name.basics
+    (~300 MB gz), which made every /profile request a ~1 GB read. The memo is
+    keyed on the set of rated IDs and the (path, mtime, size) of both files, so
+    the stream runs once per ratings or dataset change. Concurrent callers wait
+    for the load in progress instead of starting their own, and a failed load is
+    remembered too (as no crew data) so a bad file is not re-streamed per request.
+    The returned dicts are shared between callers: treat them as read-only.
+    """
+    global _crew_memo
+    if _datasets_downloading:
+        # Files being downloaded are still growing: reading one would stream a
+        # partial gzip, and its moving mtime would defeat the memo.
+        return None, None, None
+    settings = get_settings()
+    key = (
+        frozenset(rated_ids),
+        _file_signature(PROJECT_ROOT / settings.imdb_datasets.title_principals),
+        _file_signature(PROJECT_ROOT / settings.imdb_datasets.name_basics),
+    )
+    with _crew_memo_lock:
+        if _crew_memo is not None and _crew_memo[0] == key:
+            return _crew_memo[1]
+        try:
+            result = load_crew_for_rated_titles(list(rated_ids))
+        except Exception as e:  # noqa: BLE001
+            logger.warning("Could not load crew for rated titles: %s", e)
+            result = (None, None, None)
+        _crew_memo = (key, result)
+        return result
 
 
 def load_candidates_from_datasets(

@@ -8,6 +8,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import RedirectResponse
 
 from app.api.routes import router
+from app.core.auth import operator_gate_state
 from app.services.candidates import download_datasets, invalidate_stale_cache
 
 logging.basicConfig(
@@ -29,6 +30,7 @@ def _startup_downloads():
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    logger.info("Startup: %s", operator_gate_state())
     invalidate_stale_cache()
     thread = threading.Thread(target=_startup_downloads, daemon=True)
     thread.start()
@@ -62,6 +64,13 @@ IMDB's public bulk datasets.
 POST /api/v1/download-datasets   ← run once to fetch IMDB data files
 POST /api/v1/recommendations     ← run the pipeline and get results
 ```
+
+## Operator token
+
+Routes that change state or start work need the operator token configured in
+`IMDB_OPERATOR_TOKEN` (at least 24 characters), sent as `X-Operator-Token: <token>`
+or `Authorization: Bearer <token>`: 401 without it, 403 when operator actions are
+disabled on this deployment. `GET /api/v1/operator/check` validates a token.
 
 ## Configuration
 
