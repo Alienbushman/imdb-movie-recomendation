@@ -10,9 +10,12 @@ Personalized movie, series, and anime recommendations based on your IMDB rating 
 
 You have three options (choose one):
 
-- **IMDB URL** (easiest): Use the frontend or pass `imdb_url` to `POST /recommendations` — the backend fetches your ratings automatically
-- **CSV upload**: Export your ratings from IMDB and upload via the frontend or `POST /upload-watchlist`
+- **IMDB URL** (easiest): pass `imdb_url` to `POST /recommendations` — the backend fetches your ratings automatically
+- **CSV upload**: Export your ratings from IMDB and send the file to `POST /upload-watchlist`
 - **Manual placement**: Download the CSV from [IMDB ratings export](https://www.imdb.com/list/ratings/export) and place it at `data/watchlist.csv`
+
+The first two need the operator token (step 3). The bundled frontend does not
+send it yet, so it cannot do either of them (see step 5).
 
 ### 2. Build and start
 
@@ -56,7 +59,10 @@ This fetches ~1 GB of IMDB bulk data into `data/datasets/` on your host (mounted
 curl -X POST -H "X-Operator-Token: $IMDB_OPERATOR_TOKEN" http://localhost:8562/api/v1/recommendations
 ```
 
-Or use the frontend at http://localhost:9137 — click "Generate Recommendations".
+The bundled frontend at http://localhost:9137 cannot start a run until it sends
+the operator token, and it does not send one yet: its Generate button gets 403
+while no token is configured and 401 once one is. Use the `curl` command above;
+[docs/operator.md](docs/operator.md) is the contract a client has to follow.
 
 ---
 

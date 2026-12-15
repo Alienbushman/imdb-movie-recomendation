@@ -86,7 +86,7 @@ the token itself. A client can hide operator controls when it is false.
 
 ## Public routes
 
-- Every `GET` route.
+- Every `GET` route except `GET /api/v1/operator/check`.
 - `POST /api/v1/recommendations/filter`, on purpose: it is how visitors read
   recommendations. It only queries the scored results of the last run, writes
   nothing and never starts the pipeline.
