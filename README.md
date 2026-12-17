@@ -14,8 +14,8 @@ You have three options (choose one):
 - **CSV upload**: Export your ratings from IMDB and send the file to `POST /upload-watchlist`
 - **Manual placement**: Download the CSV from [IMDB ratings export](https://www.imdb.com/list/ratings/export) and place it at `data/watchlist.csv`
 
-The first two need the operator token (step 3). The bundled frontend does not
-send it yet, so it cannot do either of them (see step 5).
+The first two need the operator token (step 3). The bundled frontend sends it
+only in operator mode (see step 5); every other visitor gets the read-only view.
 
 ### 2. Build and start
 
@@ -60,9 +60,12 @@ This fetches ~1 GB of IMDB bulk data into `data/datasets/` on your host (mounted
 curl -X POST -H "X-Operator-Token: $IMDB_OPERATOR_TOKEN" http://localhost:8562/api/v1/recommendations
 ```
 
-The bundled frontend at http://localhost:9137 cannot start a run until it sends
-the operator token, and it does not send one yet: its Generate button gets 403
-while no token is configured and 401 once one is. Use the `curl` command above;
+Or use the bundled frontend at http://localhost:9137 in operator mode: open it
+with `?operator`, paste the token, and Generate, Retrain and Data Source appear.
+It unlocks only when `GET /api/v1/operator/check` answers 204 for that token and
+`/status` reports `operator_enabled: true`, and it keeps the token in the
+browser's localStorage until you press Lock. Without operator mode it is
+read-only and never starts a run.
 [docs/operator.md](docs/operator.md) is the contract a client has to follow.
 
 ---
