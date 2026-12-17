@@ -21,7 +21,12 @@ from app.services.candidates import (
 )
 from app.services.dismissed import get_dismissed_ids
 from app.services.ingest import get_seen_imdb_ids, load_watchlist
-from app.services.model import load_taste_model, train_taste_model
+from app.services.model import (
+    load_model_bundle,
+    load_taste_model,
+    taste_model_predates_truncation_fix,
+    train_taste_model,
+)
 from app.services.recommend import build_recommendations
 from app.services.scrape import fetch_imdb_ratings_csv, save_ratings_csv
 
@@ -293,6 +298,12 @@ def _execute_pipeline(
     logger.info("Step 3/4: Preparing taste model (retrain=%s)", retrain)
     t0 = time.perf_counter()
     loaded = None if retrain else load_taste_model()
+    if loaded is not None and taste_model_predates_truncation_fix(load_model_bundle()):
+        logger.warning(
+            "Saved taste model predates the lambdarank truncation fix (it scores almost "
+            "every candidate on one flat floor): retraining instead of reusing it"
+        )
+        loaded = None
     if loaded is not None:
         model, feature_names, taste = loaded
         mae = None

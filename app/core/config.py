@@ -118,6 +118,12 @@ class ModelConfig(BaseModel):
     test_size: float = 0.2
     random_state: int = 42
 
+    # LambdaRank only computes gradients for pairs that involve the top N rows
+    # of a query group. Every rated title is in one group here, and LightGBM's
+    # default of 30 taught the model "what is a 10" and nothing about the rest
+    # of the ordering. None = the whole group.
+    lambdarank_truncation_level: int | None = None
+
     split: ModelSplitConfig = ModelSplitConfig()
     decay: ModelDecayConfig = ModelDecayConfig()
     cv: ModelCVConfig = ModelCVConfig()

@@ -228,6 +228,7 @@ def _fit_estimator(
         model = lgb.LGBMRanker(
             objective="lambdarank",
             label_gain=_LABEL_GAIN,
+            lambdarank_truncation_level=_truncation_level(params, len(X_train)),
             **common,
         )
         # All rows form a single query group (single-user system).
@@ -241,6 +242,34 @@ def _fit_estimator(
         model = lgb.LGBMRegressor(objective="regression", **common)
         model.fit(X_train, y_train, sample_weight=weights_train)
     return model
+
+
+def _truncation_level(params: dict[str, Any], group_size: int) -> int:
+    """How many top rows of the query group LambdaRank learns to order.
+
+    All rated titles form one query group, so LightGBM's default (30) would only
+    teach the model to tell the user's ~30 best-rated titles from the rest: the
+    output collapses to a few high scores and a flat floor. None (the default)
+    means the whole group.
+    """
+    level = params.get("lambdarank_truncation_level")
+    return max(1, int(level) if level else int(group_size))
+
+
+def taste_model_predates_truncation_fix(bundle: dict | None) -> bool:
+    """True for a saved lambdarank model trained before the truncation fix.
+
+    Such a model was trained with LightGBM's default truncation of 30 and scores
+    nearly every candidate on one flat floor. It must be retrained, not reused:
+    a ``force`` or IMDb-fetch run would otherwise rescore with it and rewrite
+    the same collapsed scores.
+    """
+    if not bundle:
+        return False
+    is_ranker = bundle.get("objective") == "lambdarank" or isinstance(
+        bundle.get("model"), lgb.LGBMRanker
+    )
+    return is_ranker and "lambdarank_truncation_level" not in bundle
 
 
 # ---------------------------------------------------------------------------
@@ -398,6 +427,7 @@ def train_taste_model(
         "bagging_fraction": cfg.bagging_fraction,
         "bagging_freq": cfg.bagging_freq,
         "random_state": cfg.random_state,
+        "lambdarank_truncation_level": cfg.lambdarank_truncation_level,
     }
     best_params: dict[str, Any] = {}
     if cfg.optuna.enabled:
@@ -493,6 +523,13 @@ def train_taste_model(
                 "trained_at": datetime.utcnow().isoformat() + "Z",
                 "shap_explainer": shap_explainer,
                 "label_gain": _LABEL_GAIN if cfg.objective == "lambdarank" else None,
+                # Its presence marks a model trained after the truncation fix
+                # (see taste_model_predates_truncation_fix).
+                "lambdarank_truncation_level": (
+                    model.get_params().get("lambdarank_truncation_level")
+                    if cfg.objective == "lambdarank"
+                    else None
+                ),
             },
             f,
         )
@@ -807,13 +844,18 @@ def predict_scores(
         scores_arr = np.clip(raw, 1.0, 10.0)
 
     scores = [float(s) for s in scores_arr]
+    threshold = get_settings().recommendations.min_predicted_score
     logger.info(
-        "Predicted scores for %d candidates in %.2fs — mean=%.2f min=%.2f max=%.2f (ranker=%s)",
+        "Predicted scores for %d candidates in %.2fs — mean=%.2f median=%.2f min=%.2f "
+        "max=%.2f, %d at or above min_predicted_score %.1f (ranker=%s)",
         len(scores),
         time.perf_counter() - t0,
         float(np.mean(scores_arr)),
+        float(np.median(scores_arr)),
         float(np.min(scores_arr)),
         float(np.max(scores_arr)),
+        int(np.count_nonzero(scores_arr >= threshold)),
+        threshold,
         is_ranker,
     )
     return scores

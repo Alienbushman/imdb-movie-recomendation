@@ -62,6 +62,12 @@ model:
   # Train/test split ratio (used by both temporal and random modes)
   test_size: 0.2
   random_state: 42
+  # LambdaRank learns only from pairs involving the top N rows of the (single)
+  # query group. LightGBM's default of 30 taught the model "what is a 10" and
+  # nothing else: scores collapsed into a few titles at 9.7-10 and a flat floor
+  # under min_predicted_score (alienbushman.com, 2026-12-17). null = every row.
+  # A model saved without this setting is retrained on the next heavy run.
+  lambdarank_truncation_level: null
   # T1.3: Temporal vs random holdout. "temporal" = most-recent rate_date rows
   # become the test set, which is the honest eval for taste drift.
   split:

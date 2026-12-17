@@ -124,3 +124,16 @@ curl -X POST -H "X-Operator-Token: $IMDB_OPERATOR_TOKEN" \
 ```
 
 Then poll `GET /imdb/api/v1/status` until `pipeline_running` is false.
+
+## After deploying the lambdarank truncation fix
+
+A taste model saved before `model.lambdarank_truncation_level` existed was
+trained on only the top 30 of the user's ratings. It scores a handful of titles
+at 9.7-10 and nearly everything else on one flat floor under
+`min_predicted_score`, so visitors see a few movies, a few series and no anime.
+Deploying the fix does not rescore anything by itself: visitors keep reading
+the stored scores. Start one forced run (the same command as above). The
+pipeline sees that the saved model predates the fix, logs `Saved taste model
+predates the lambdarank truncation fix`, retrains it and rescores every
+candidate. `retrain=true` does the same. The run is heavy, so it counts against
+the cooldown.
