@@ -1,20 +1,30 @@
 import { ref, computed } from 'vue'
 import { createPinia, setActivePinia } from 'pinia'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { RecommendationResponse } from '../types'
 
-// Stub Nuxt auto-imports so the store module can resolve them
+// Stub the Nuxt auto-imports the store uses, then load the store dynamically so the
+// stubs are in place first (a static import would be hoisted above them).
 const mockApi = {
-  getRecommendations: vi.fn(),
   filterRecommendations: vi.fn(),
+  startRecommendations: vi.fn(),
+  getStatus: vi.fn(),
 }
+const operator = { isOperator: ref(false) }
 vi.stubGlobal('ref', ref)
 vi.stubGlobal('computed', computed)
 vi.stubGlobal('useApi', () => mockApi)
+vi.stubGlobal('useOperator', () => operator)
 
-// Import stores after globals are in place
-import { useRecommendationsStore } from './recommendations'
-import { useFiltersStore } from './filters'
+type StoreModule = typeof import('./recommendations')
+type FiltersModule = typeof import('./filters')
+let useRecommendationsStore: StoreModule['useRecommendationsStore']
+let useFiltersStore: FiltersModule['useFiltersStore']
+
+beforeAll(async () => {
+  ({ useRecommendationsStore } = await import('./recommendations'))
+  ;({ useFiltersStore } = await import('./filters'))
+})
 
 function makeFakeResponse(overrides: Partial<RecommendationResponse> = {}): RecommendationResponse {
   return {
@@ -30,16 +40,35 @@ function makeFakeResponse(overrides: Partial<RecommendationResponse> = {}): Reco
   }
 }
 
+// What $fetch throws for an HTTP error status.
+function httpError(status: number, headers: Record<string, string> = {}, detail?: string) {
+  return Object.assign(new Error(`HTTP ${status}`), {
+    status,
+    statusCode: status,
+    data: detail ? { detail } : undefined,
+    response: { status, headers: new Headers(headers) },
+  })
+}
+
+const idleStatus = { pipeline_running: false, pipeline_error: null, pipeline_step: null, pipeline_step_label: null }
+
 describe('useRecommendationsStore', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
     vi.clearAllMocks()
+    operator.isOperator.value = false
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
   })
 
   describe('initial state', () => {
-    it('starts with no data and loading false', () => {
+    it('starts with no data, not initialized and loading false', () => {
       const store = useRecommendationsStore()
       expect(store.data).toBeNull()
+      expect(store.initialized).toBe(false)
+      expect(store.notGenerated).toBe(false)
       expect(store.loading).toBe(false)
       expect(store.error).toBeNull()
       expect(store.tab).toBe('movies')
@@ -72,55 +101,174 @@ describe('useRecommendationsStore', () => {
 
     it('returns anime when tab is anime', () => {
       const store = useRecommendationsStore()
-      const resp = makeFakeResponse()
-      store.data = resp
+      store.data = makeFakeResponse()
       store.tab = 'anime'
       expect(store.currentList).toEqual([])
     })
   })
 
-  describe('generate', () => {
-    it('calls API and stores the response', async () => {
+  describe('loadOrGenerate (first load)', () => {
+    it('stays uninitialized while the first read is in flight, then stores the data', async () => {
       const resp = makeFakeResponse()
-      mockApi.getRecommendations.mockResolvedValue(resp)
+      let answer!: (r: RecommendationResponse) => void
+      mockApi.filterRecommendations.mockReturnValue(new Promise((resolve) => { answer = resolve }))
 
       const store = useRecommendationsStore()
-      await store.generate()
+      const pending = store.loadOrGenerate()
+      expect(store.initialized).toBe(false)
+      expect(store.loading).toBe(true)
 
-      expect(mockApi.getRecommendations).toHaveBeenCalledOnce()
+      answer(resp)
+      await pending
+      expect(store.initialized).toBe(true)
       expect(store.data).toEqual(resp)
       expect(store.pipelineReady).toBe(true)
-      expect(store.lastOperation).toBe('generate')
+      expect(store.lastOperation).toBe('filter')
       expect(store.loading).toBe(false)
+    })
+
+    it('passes filters from the filters store to the read', async () => {
+      mockApi.filterRecommendations.mockResolvedValue(makeFakeResponse())
+      useFiltersStore().minYear = 2015
+
+      await useRecommendationsStore().loadOrGenerate()
+
+      expect(mockApi.filterRecommendations.mock.calls[0]![0]).toMatchObject({ min_year: 2015 })
+    })
+
+    it('on a 409 marks the deployment not generated and never starts a run (visitor)', async () => {
+      mockApi.filterRecommendations.mockRejectedValue(httpError(409, {}, 'No scored results available.'))
+
+      const store = useRecommendationsStore()
+      await store.loadOrGenerate()
+
+      expect(store.initialized).toBe(true)
+      expect(store.notGenerated).toBe(true)
+      expect(store.pipelineReady).toBe(false)
+      expect(store.error).toBeNull()
+      expect(mockApi.startRecommendations).not.toHaveBeenCalled()
+    })
+
+    it('on a 409 does not start a run for the operator either (no fallback)', async () => {
+      operator.isOperator.value = true
+      mockApi.filterRecommendations.mockRejectedValue(httpError(409))
+
+      const store = useRecommendationsStore()
+      await store.loadOrGenerate()
+
+      expect(store.notGenerated).toBe(true)
+      expect(mockApi.startRecommendations).not.toHaveBeenCalled()
+    })
+
+    it('on another failure sets the error and still initializes', async () => {
+      mockApi.filterRecommendations.mockRejectedValue({ data: { detail: 'Backend unavailable' } })
+
+      const store = useRecommendationsStore()
+      await store.loadOrGenerate()
+
+      expect(store.initialized).toBe(true)
+      expect(store.error).toBe('Backend unavailable')
+      expect(store.notGenerated).toBe(false)
+      expect(mockApi.startRecommendations).not.toHaveBeenCalled()
+    })
+  })
+
+  describe('generate / rescrape (operator gate)', () => {
+    it('a visitor generate() sends no request at all', async () => {
+      const store = useRecommendationsStore()
+      await store.generate(true, 'https://www.imdb.com/user/ur0/ratings/', true)
+
+      expect(mockApi.startRecommendations).not.toHaveBeenCalled()
+      expect(mockApi.getStatus).not.toHaveBeenCalled()
+      expect(mockApi.filterRecommendations).not.toHaveBeenCalled()
+      expect(store.loading).toBe(false)
+    })
+
+    it('a visitor rescrape() sends no request at all', async () => {
+      const store = useRecommendationsStore()
+      store.savedImdbUrl = 'https://www.imdb.com/user/ur0/ratings/'
+      await store.rescrape()
+
+      expect(mockApi.startRecommendations).not.toHaveBeenCalled()
+      expect(mockApi.filterRecommendations).not.toHaveBeenCalled()
+    })
+
+    it('the operator starts a run, polls /status and reads the results', async () => {
+      vi.useFakeTimers()
+      operator.isOperator.value = true
+      const resp = makeFakeResponse()
+      mockApi.startRecommendations.mockResolvedValue({ status: 'started' })
+      mockApi.getStatus.mockResolvedValue(idleStatus)
+      mockApi.filterRecommendations.mockResolvedValue(resp)
+      useFiltersStore().minYear = 2015
+
+      const store = useRecommendationsStore()
+      const run = store.generate(true)
+      await vi.advanceTimersByTimeAsync(2000)
+      await run
+
+      expect(mockApi.startRecommendations).toHaveBeenCalledOnce()
+      expect(mockApi.startRecommendations.mock.calls[0]![0]).toMatchObject({ min_year: 2015 })
+      expect(mockApi.startRecommendations.mock.calls[0]![1]).toBe(true)
+      expect(store.data).toEqual(resp)
+      expect(store.lastOperation).toBe('generate')
+      expect(store.pipelineReady).toBe(true)
       expect(store.error).toBeNull()
     })
 
-    it('passes filters from filters store to the API', async () => {
-      mockApi.getRecommendations.mockResolvedValue(makeFakeResponse())
-
-      const filtersStore = useFiltersStore()
-      filtersStore.minYear = 2015
+    it('a 409 on start attaches to the run in progress', async () => {
+      vi.useFakeTimers()
+      operator.isOperator.value = true
+      mockApi.startRecommendations.mockRejectedValue(httpError(409))
+      mockApi.getStatus.mockResolvedValue(idleStatus)
+      mockApi.filterRecommendations.mockResolvedValue(makeFakeResponse())
 
       const store = useRecommendationsStore()
-      await store.generate()
+      const run = store.generate()
+      await vi.advanceTimersByTimeAsync(2000)
+      await run
 
-      const passedFilters = mockApi.getRecommendations.mock.calls[0]![0]
-      expect(passedFilters).toMatchObject({ min_year: 2015 })
+      expect(mockApi.getStatus).toHaveBeenCalled()
+      expect(store.data).not.toBeNull()
+      expect(store.error).toBeNull()
     })
 
-    it('passes retrain flag to the API', async () => {
-      mockApi.getRecommendations.mockResolvedValue(makeFakeResponse())
+    it('a 429 shows the Retry-After wait', async () => {
+      operator.isOperator.value = true
+      mockApi.startRecommendations.mockRejectedValue(httpError(429, { 'Retry-After': '120' }))
 
       const store = useRecommendationsStore()
       await store.generate(true)
 
-      expect(mockApi.getRecommendations.mock.calls[0]![1]).toBe(true)
+      expect(store.error).toContain('120 s')
+      expect(store.error).toContain('2 min')
+      expect(mockApi.getStatus).not.toHaveBeenCalled()
+      expect(store.loading).toBe(false)
     })
 
-    it('sets error on API failure', async () => {
-      mockApi.getRecommendations.mockRejectedValue({
-        data: { detail: 'No watchlist found' },
-      })
+    it('a 403 says operator actions are disabled', async () => {
+      operator.isOperator.value = true
+      mockApi.startRecommendations.mockRejectedValue(httpError(403, {}, 'operator actions are disabled on this deployment'))
+
+      const store = useRecommendationsStore()
+      await store.generate()
+
+      expect(store.error).toBe('Operator actions are disabled on this deployment')
+    })
+
+    it('a 401 asks for the token again', async () => {
+      operator.isOperator.value = true
+      mockApi.startRecommendations.mockRejectedValue(httpError(401))
+
+      const store = useRecommendationsStore()
+      await store.generate()
+
+      expect(store.error).toMatch(/token was rejected/)
+    })
+
+    it('uses the detail of any other failure', async () => {
+      operator.isOperator.value = true
+      mockApi.startRecommendations.mockRejectedValue({ data: { detail: 'No watchlist found' } })
 
       const store = useRecommendationsStore()
       await store.generate()
@@ -130,19 +278,9 @@ describe('useRecommendationsStore', () => {
       expect(store.loading).toBe(false)
     })
 
-    it('uses message when detail is absent', async () => {
-      mockApi.getRecommendations.mockRejectedValue({
-        message: 'Network error',
-      })
-
-      const store = useRecommendationsStore()
-      await store.generate()
-
-      expect(store.error).toBe('Network error')
-    })
-
-    it('uses fallback message when no detail or message', async () => {
-      mockApi.getRecommendations.mockRejectedValue({})
+    it('uses the fallback message when there is no detail or message', async () => {
+      operator.isOperator.value = true
+      mockApi.startRecommendations.mockRejectedValue({})
 
       const store = useRecommendationsStore()
       await store.generate()
@@ -152,61 +290,39 @@ describe('useRecommendationsStore', () => {
   })
 
   describe('applyFilters', () => {
-    it('delegates to generate when pipeline is not ready', async () => {
+    it('reads with the filters even when the pipeline is not marked ready, never starting a run', async () => {
       const resp = makeFakeResponse()
-      mockApi.getRecommendations.mockResolvedValue(resp)
+      mockApi.filterRecommendations.mockResolvedValue(resp)
 
       const store = useRecommendationsStore()
       expect(store.pipelineReady).toBe(false)
-
-      await store.applyFilters()
-
-      expect(mockApi.getRecommendations).toHaveBeenCalledOnce()
-      expect(mockApi.filterRecommendations).not.toHaveBeenCalled()
-      expect(store.data).toEqual(resp)
-    })
-
-    it('calls filterRecommendations when pipeline is ready', async () => {
-      const genResp = makeFakeResponse()
-      const filterResp = makeFakeResponse({ model_accuracy: 0.9 })
-      mockApi.getRecommendations.mockResolvedValue(genResp)
-      mockApi.filterRecommendations.mockResolvedValue(filterResp)
-
-      const store = useRecommendationsStore()
-      await store.generate() // make pipeline ready
       await store.applyFilters()
 
       expect(mockApi.filterRecommendations).toHaveBeenCalledOnce()
-      expect(store.data).toEqual(filterResp)
+      expect(mockApi.startRecommendations).not.toHaveBeenCalled()
+      expect(store.data).toEqual(resp)
       expect(store.lastOperation).toBe('filter')
     })
 
-    it('falls back to generate on 409 (no cached scores)', async () => {
-      const genResp = makeFakeResponse()
-      mockApi.getRecommendations.mockResolvedValue(genResp)
-      mockApi.filterRecommendations.mockRejectedValue({
-        status: 409,
-        data: { detail: 'No scored results available' },
-      })
+    it('on a 409 marks not generated instead of falling back to generate()', async () => {
+      operator.isOperator.value = true
+      mockApi.filterRecommendations.mockRejectedValue(httpError(409))
 
       const store = useRecommendationsStore()
-      store.pipelineReady = true // simulate ready state
+      store.pipelineReady = true
       await store.applyFilters()
 
-      // Should have called filterRecommendations first, then fallen back to generate
-      expect(mockApi.filterRecommendations).toHaveBeenCalledOnce()
-      expect(mockApi.getRecommendations).toHaveBeenCalledOnce()
-      expect(store.data).toEqual(genResp)
+      expect(mockApi.startRecommendations).not.toHaveBeenCalled()
+      expect(store.notGenerated).toBe(true)
+      expect(store.pipelineReady).toBe(false)
+      expect(store.error).toBeNull()
     })
 
-    it('sets error on non-"No scored results" API failure', async () => {
-      mockApi.getRecommendations.mockResolvedValue(makeFakeResponse())
-      mockApi.filterRecommendations.mockRejectedValue({
-        data: { detail: 'Internal server error' },
-      })
+    it('sets the error on any other failure', async () => {
+      mockApi.filterRecommendations.mockRejectedValue({ data: { detail: 'Internal server error' } })
 
       const store = useRecommendationsStore()
-      await store.generate()
+      store.pipelineReady = true
       await store.applyFilters()
 
       expect(store.error).toBe('Internal server error')
@@ -232,10 +348,10 @@ describe('useRecommendationsStore', () => {
 
   describe('clearError', () => {
     it('clears the error', async () => {
-      mockApi.getRecommendations.mockRejectedValue({ message: 'fail' })
+      mockApi.filterRecommendations.mockRejectedValue({ message: 'fail' })
 
       const store = useRecommendationsStore()
-      await store.generate()
+      await store.loadOrGenerate()
       expect(store.error).toBeTruthy()
 
       store.clearError()

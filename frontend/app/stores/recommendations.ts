@@ -2,18 +2,25 @@ import { defineStore } from 'pinia'
 import type { RecommendationResponse, ContentTab, ApiError, SortOption } from '../types'
 import { CONTENT_TABS } from '../types'
 import { useFiltersStore } from './filters'
+import { operatorErrorMessage } from '../composables/useApi'
 
 export const useRecommendationsStore = defineStore('recommendations', () => {
   const filtersStore = useFiltersStore()
   const api = useApi()
+  const operator = useOperator()
 
   const data = ref<RecommendationResponse | null>(null)
+  // false until the first loadOrGenerate() settles (data, 409 or error). Until then the
+  // page shows a loading state, never "Showing 0" or an empty state (SSR included).
+  const initialized = ref(false)
+  // The backend answered 409 to a read: nothing has been generated on this deployment yet.
+  const notGenerated = ref(false)
   const loading = ref(false)
   const error = ref<string | null>(null)
   const tab = ref<ContentTab>('movies')
-  // pipelineReady tracks whether generate() has been called at least once this session.
-  // When false, applyFilters() falls back to generate() since there are no cached scores to filter.
-  // Set to true after a successful generate(), never reset to false.
+  // pipelineReady: the backend has scored results to filter (a read or a run succeeded).
+  // Reset when a read answers 409. Nothing falls back to generate() any more: a run is
+  // only ever started by an explicit operator action, never by a read.
   const pipelineReady = ref(false)
   const lastOperation = ref<'filter' | 'generate' | null>(null)
   // Last IMDB ratings URL used with generate(). Persisted so the Rescrape button
@@ -53,6 +60,17 @@ export const useRecommendationsStore = defineStore('recommendations', () => {
   function extractErrorMessage(e: unknown, fallback: string): string {
     const err = e as ApiError
     return err.data?.detail || err.message || fallback
+  }
+
+  // Gated calls (401/403/409/429, or a locked-mode refusal) get a plain-language message.
+  function describeError(e: unknown, fallback: string): string {
+    return operatorErrorMessage(e) || extractErrorMessage(e, fallback)
+  }
+
+  // A read answered 409: nothing generated yet. A visitor must not start a run for it.
+  function markNotGenerated() {
+    pipelineReady.value = false
+    notGenerated.value = true
   }
 
   // Poll /status until the background pipeline finishes, then fetch results.
@@ -100,11 +118,17 @@ export const useRecommendationsStore = defineStore('recommendations', () => {
 
     data.value = await api.filterRecommendations(filtersStore.buildFilters())
     pipelineReady.value = true
+    notGenerated.value = false
     lastOperation.value = 'generate'
     console.log('[recommendations] waitForPipelineAndFetch — OK |', data.value.movies.length, 'movies,', data.value.series.length, 'series,', data.value.anime.length, 'anime')
   }
 
   async function generate(retrain = false, imdbUrl?: string, force = false) {
+    if (!operator.isOperator.value) {
+      // Visitors never start runs: return before any request (the API would 401/403 anyway).
+      console.log('[recommendations] generate — operator mode locked, no request')
+      return
+    }
     console.log('[recommendations] generate — retrain:', retrain, '| force:', force, '| pipelineReady:', pipelineReady.value)
     if (loading.value) {
       console.log('[recommendations] generate — already running, ignoring duplicate call')
@@ -123,14 +147,15 @@ export const useRecommendationsStore = defineStore('recommendations', () => {
         const err = e as ApiError
         // 409 = a pipeline is already running (e.g. after a page refresh mid-run).
         // Attach to it by polling instead of surfacing an error.
-        if (err.status !== 409) {
+        if ((err.status ?? err.statusCode) !== 409) {
           throw e
         }
         console.log('[recommendations] generate — pipeline already running, attaching to it')
+        generateProgress.value = { step: null, label: 'A run is already in progress: following it…' }
       }
       await waitForPipelineAndFetch()
     } catch (e: unknown) {
-      error.value = extractErrorMessage(e, 'Failed to generate recommendations')
+      error.value = describeError(e, 'Failed to generate recommendations')
       console.error('[recommendations] generate — FAILED:', error.value)
     } finally {
       loading.value = false
@@ -142,6 +167,10 @@ export const useRecommendationsStore = defineStore('recommendations', () => {
   // Bypasses the scored-cache shortcut via force=true so a partial/failed prior
   // scrape can't leave us stuck serving cached scores.
   async function rescrape() {
+    if (!operator.isOperator.value) {
+      console.log('[recommendations] rescrape — operator mode locked, no request')
+      return
+    }
     console.log('[recommendations] rescrape — savedImdbUrl:', savedImdbUrl.value)
     if (!savedImdbUrl.value) {
       error.value = 'No IMDB URL saved — enter one in Data Source first.'
@@ -170,25 +199,23 @@ export const useRecommendationsStore = defineStore('recommendations', () => {
     }
   }
 
+  // Re-query the last run's scores with the current filters (POST /recommendations/filter,
+  // the public read path). Never starts a run: a 409 means nothing is generated yet.
   async function applyFilters() {
     console.log('[recommendations] applyFilters — pipelineReady:', pipelineReady.value)
-    if (!pipelineReady.value) {
-      console.log('[recommendations] applyFilters — no cached scores, falling back to generate()')
-      return generate()
-    }
     loading.value = true
     error.value = null
-    let shouldGenerate = false
     try {
       data.value = await api.filterRecommendations(filtersStore.buildFilters())
+      pipelineReady.value = true
+      notGenerated.value = false
       lastOperation.value = 'filter'
       console.log('[recommendations] applyFilters — OK |', data.value.movies.length, 'movies,', data.value.series.length, 'series,', data.value.anime.length, 'anime')
     } catch (e: unknown) {
       const err = e as ApiError
-      // 409 = backend has no cached scores yet; fall back to full pipeline run
-      if (err.status === 409) {
-        console.log('[recommendations] applyFilters — 409 from backend, falling back to generate()')
-        shouldGenerate = true
+      if ((err.status ?? err.statusCode) === 409) {
+        console.log('[recommendations] applyFilters — 409: nothing generated yet')
+        markNotGenerated()
       } else {
         error.value = extractErrorMessage(e, 'Failed to filter recommendations')
         console.error('[recommendations] applyFilters — FAILED:', error.value)
@@ -196,36 +223,32 @@ export const useRecommendationsStore = defineStore('recommendations', () => {
     } finally {
       loading.value = false
     }
-    if (shouldGenerate) {
-      return generate()
-    }
   }
 
+  // First load of the page. Despite the name (kept: callers and checks use it) it only
+  // reads: a 409 shows "being prepared", and only the operator can start a run.
   async function loadOrGenerate() {
-    console.log('[recommendations] loadOrGenerate — trying fast path first')
+    console.log('[recommendations] loadOrGenerate — reading cached scores')
     loading.value = true
     error.value = null
-    let shouldGenerate = false
     try {
       data.value = await api.filterRecommendations(filtersStore.buildFilters())
       pipelineReady.value = true
+      notGenerated.value = false
       lastOperation.value = 'filter'
-      console.log('[recommendations] loadOrGenerate — fast path OK')
+      console.log('[recommendations] loadOrGenerate — OK')
     } catch (e: unknown) {
       const err = e as ApiError
-      if (err.status === 409) {
-        pipelineReady.value = false
-        console.log('[recommendations] loadOrGenerate — no cached scores, running full pipeline')
-        shouldGenerate = true
+      if ((err.status ?? err.statusCode) === 409) {
+        console.log('[recommendations] loadOrGenerate — 409: nothing generated yet')
+        markNotGenerated()
       } else {
         error.value = extractErrorMessage(e, 'Failed to load recommendations')
         console.error('[recommendations] loadOrGenerate — FAILED:', error.value)
       }
     } finally {
       loading.value = false
-    }
-    if (shouldGenerate) {
-      return generate()
+      initialized.value = true
     }
   }
 
@@ -243,6 +266,8 @@ export const useRecommendationsStore = defineStore('recommendations', () => {
 
   return {
     data,
+    initialized,
+    notGenerated,
     loading,
     error,
     tab,

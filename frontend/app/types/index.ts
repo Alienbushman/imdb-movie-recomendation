@@ -6,8 +6,12 @@ export const CONTENT_TABS: ContentTab[] = ['movies', 'series', 'anime']
 
 export interface ApiError {
   status?: number
+  statusCode?: number
   data?: { detail?: string }
   message?: string
+  response?: { status?: number, headers?: { get?: (name: string) => string | null } }
+  /** Set by useApi on a failed operator-gated call (401/403/409/429) or a locked-mode refusal */
+  operatorMessage?: string
 }
 
 export interface SimilarToRef {
@@ -267,6 +271,8 @@ export interface PipelineStatus {
   pipeline_step_label: string | null
   pipeline_error: string | null
   pipeline_started_at: string | null
+  /** Whether operator actions are enabled on this deployment; absent on backends that predate the gate */
+  operator_enabled?: boolean
 }
 
 /** Shared interface for items displayed in RecommendationCard */

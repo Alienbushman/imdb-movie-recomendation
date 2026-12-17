@@ -16,6 +16,8 @@ const emit = defineEmits<{
 
 const recommendations = useRecommendationsStore()
 const { savedImdbUrl } = storeToRefs(recommendations)
+// Every control here starts a run or changes the data: operator only.
+const { isOperator } = useOperator()
 
 // Bind the URL input to the persisted store value so the field stays populated
 // across refreshes and after partial/failed scrapes.
@@ -35,42 +37,45 @@ function handleCsvUpload(files: File | File[] | null) {
 <template>
   <!-- Actions bar -->
   <div data-e2e="actions-bar" class="d-flex align-center ga-3 mb-4 flex-wrap">
-    <v-btn
-      data-e2e="btn-generate"
-      color="primary"
-      prepend-icon="mdi-play"
-      :loading="loading"
-      @click="emit('generate', false, imdbUrl || undefined)"
-    >
-      Generate
-    </v-btn>
-    <v-btn
-      data-e2e="btn-retrain"
-      variant="outlined"
-      prepend-icon="mdi-refresh"
-      :loading="loading"
-      @click="emit('generate', true, imdbUrl || undefined)"
-    >
-      Retrain Model
-    </v-btn>
-    <v-btn
-      v-if="savedImdbUrl"
-      data-e2e="btn-rescrape"
-      variant="outlined"
-      prepend-icon="mdi-cloud-download"
-      :loading="loading"
-      @click="emit('rescrape')"
-    >
-      Rescrape from IMDB
-    </v-btn>
-    <v-btn
-      variant="text"
-      size="small"
-      :prepend-icon="showDataSource ? 'mdi-chevron-up' : 'mdi-database-import-outline'"
-      @click="showDataSource = !showDataSource"
-    >
-      Data Source
-    </v-btn>
+    <template v-if="isOperator">
+      <v-btn
+        data-e2e="btn-generate"
+        color="primary"
+        prepend-icon="mdi-play"
+        :loading="loading"
+        @click="emit('generate', false, imdbUrl || undefined)"
+      >
+        Generate
+      </v-btn>
+      <v-btn
+        data-e2e="btn-retrain"
+        variant="outlined"
+        prepend-icon="mdi-refresh"
+        :loading="loading"
+        @click="emit('generate', true, imdbUrl || undefined)"
+      >
+        Retrain Model
+      </v-btn>
+      <v-btn
+        v-if="savedImdbUrl"
+        data-e2e="btn-rescrape"
+        variant="outlined"
+        prepend-icon="mdi-cloud-download"
+        :loading="loading"
+        @click="emit('rescrape')"
+      >
+        Rescrape from IMDB
+      </v-btn>
+      <v-btn
+        data-e2e="btn-data-source"
+        variant="text"
+        size="small"
+        :prepend-icon="showDataSource ? 'mdi-chevron-up' : 'mdi-database-import-outline'"
+        @click="showDataSource = !showDataSource"
+      >
+        Data Source
+      </v-btn>
+    </template>
     <v-spacer />
     <v-chip v-if="lastOperation" data-e2e="chip-last-operation" :color="lastOperation === 'filter' ? 'success' : 'info'" variant="tonal" size="small">
       {{ lastOperation === 'filter' ? '⚡ from cache' : '🔄 full run' }}
@@ -82,7 +87,7 @@ function handleCsvUpload(files: File | File[] | null) {
 
   <!-- Collapsible data source inputs -->
   <v-expand-transition>
-    <div v-if="showDataSource" class="mb-4">
+    <div v-if="isOperator && showDataSource" data-e2e="data-source-panel" class="mb-4">
       <v-card variant="outlined" class="pa-4">
         <v-text-field
           v-model="imdbUrl"

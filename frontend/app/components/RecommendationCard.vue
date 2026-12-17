@@ -18,6 +18,8 @@ const api = useApi()
 const watchlist = useWatchlistStore()
 const feedback = useFeedbackStore()
 const { mobile } = useDisplay()
+// Watchlist, feedback and dismiss change the owner's data: operator only (the API gates them too).
+const { isOperator } = useOperator()
 const dismissing = ref(false)
 const showAllExplanations = ref(false)
 const dialogOpen = ref(false)
@@ -29,7 +31,7 @@ const mediaFetched = ref(false)
 const currentFeedback = computed(() => feedback.current(props.item.imdb_id))
 const feedbackPending = computed(() => feedback.isPending(props.item.imdb_id))
 async function setFeedback(kind: FeedbackKind) {
-  if (!props.item.imdb_id) return
+  if (!props.item.imdb_id || !isOperator.value) return
   try {
     await feedback.toggle(props.item.imdb_id, kind)
   } catch {
@@ -68,7 +70,7 @@ watch(dialogOpen, (open) => {
 })
 
 async function toggleWatchlist() {
-  if (!props.item.imdb_id) return
+  if (!props.item.imdb_id || !isOperator.value) return
   try {
     await watchlist.toggle(props.item.imdb_id)
   } catch {
@@ -77,7 +79,7 @@ async function toggleWatchlist() {
 }
 
 async function handleDismiss() {
-  if (!props.item.imdb_id) return
+  if (!props.item.imdb_id || !isOperator.value) return
   console.log('[card] dismiss:', props.item.imdb_id, props.item.title)
   dismissing.value = true
   try {
@@ -272,7 +274,7 @@ async function openPerson(name: string) {
       </v-btn>
     </v-card-text>
 
-    <v-card-actions class="pt-0 card-actions">
+    <v-card-actions v-if="isOperator" data-e2e="card-operator-actions" class="pt-0 card-actions">
       <v-tooltip :text="isWatchlisted ? 'Remove from watchlist' : 'Save to watchlist'" location="top">
         <template #activator="{ props: tp }">
           <v-btn
@@ -552,7 +554,7 @@ async function openPerson(name: string) {
           Find Similar
         </v-btn>
         <v-btn
-          v-if="item.imdb_id"
+          v-if="item.imdb_id && isOperator"
           data-e2e="btn-dialog-watchlist"
           variant="tonal"
           :color="isWatchlisted ? 'primary' : 'default'"
@@ -565,6 +567,8 @@ async function openPerson(name: string) {
         </v-btn>
         <v-spacer />
         <v-btn
+          v-if="isOperator"
+          data-e2e="btn-dialog-dismiss"
           variant="tonal"
           color="error"
           prepend-icon="mdi-close-circle"

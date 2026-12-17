@@ -6,6 +6,7 @@ import { useFiltersStore } from '../stores/filters'
 const recommendations = useRecommendationsStore()
 const filters = useFiltersStore()
 const api = useApi()
+const operator = useOperator()
 
 const gridDense = ref(false)
 onMounted(() => {
@@ -63,43 +64,64 @@ function scrollToTop() {
   contentEl.value?.scrollTo({ top: 0, behavior: 'smooth' })
 }
 
-const showSetupWizard = ref(false)
+// The setup wizard only matters to the operator: visitors cannot start a run, so for
+// them an empty deployment reads "Recommendations are being prepared" instead.
+const needsSetup = ref(false)
+const showSetupWizard = computed(() => needsSetup.value && operator.isOperator.value)
 const setupStatus = ref<PipelineStatus | null>(null)
 let statusPollInterval: ReturnType<typeof setInterval> | null = null
+let statusRetryTimer: ReturnType<typeof setTimeout> | null = null
+let unmounted = false
 
-async function initializeApp() {
-  try {
-    const status = await api.getStatus()
-    setupStatus.value = status
-
-    if (status.pipeline_running) {
-      // A pipeline run is already in progress (different tab, prior session, or
-      // a page refresh mid-run). Attach to it so the user sees progress and gets
-      // the results when it finishes — don't start a new run.
-      if (!status.watchlist_ready || !status.scored_db_ready) {
-        showSetupWizard.value = true
-        startStatusPolling()
-      } else {
-        showSetupWizard.value = false
-      }
-      recommendations.attachToRunningPipeline()
-      return
-    }
-
-    if (status.watchlist_ready) {
-      // Returning user — proceed with normal load flow
-      showSetupWizard.value = false
-      recommendations.loadOrGenerate()
-    } else {
-      // Fresh install — show wizard
-      showSetupWizard.value = true
-      startStatusPolling()
-    }
-  } catch {
-    // Backend still starting up; show wizard and retry
-    showSetupWizard.value = true
-    setTimeout(initializeApp, 2000)
+function applyStatus(status: PipelineStatus) {
+  setupStatus.value = status
+  if (status.pipeline_running) {
+    // A pipeline run is already in progress (different tab, prior session, or
+    // a page refresh mid-run). Attach to it so the page shows progress and gets
+    // the results when it finishes — don't start a new run.
+    needsSetup.value = !status.watchlist_ready || !status.scored_db_ready
+    recommendations.attachToRunningPipeline()
+    return
   }
+  // Fresh install: the operator gets the wizard (polling starts when it shows).
+  needsSetup.value = !status.watchlist_ready
+}
+
+// Status and results load in parallel: the results read (the slow one) must not wait
+// for /status. Neither ever starts a run.
+async function initializeApp() {
+  const statusRead = operator.fetchStatus()
+  // Back on this page while a run started earlier is still being followed: let that
+  // finish and fetch the results instead of racing it with a second read.
+  const resultsRead = recommendations.loading && recommendations.initialized
+    ? Promise.resolve()
+    : recommendations.loadOrGenerate()
+  let status: PipelineStatus | null = null
+  try {
+    status = await statusRead
+  } catch {
+    // Backend still starting up: retry the status read below.
+  }
+  await resultsRead
+  if (unmounted) return
+  if (status) applyStatus(status)
+  else scheduleStatusRetry()
+}
+
+function scheduleStatusRetry() {
+  if (statusRetryTimer || unmounted) return
+  statusRetryTimer = setTimeout(async () => {
+    statusRetryTimer = null
+    try {
+      const status = await operator.fetchStatus()
+      if (unmounted) return
+      // The first results read probably failed with the backend down: read again.
+      if (!recommendations.data && !recommendations.loading) await recommendations.loadOrGenerate()
+      applyStatus(status)
+    } catch {
+      scheduleStatusRetry()
+    }
+  }, 2000)
 }
 
 function startStatusPolling() {
@@ -107,6 +129,7 @@ function startStatusPolling() {
   statusPollInterval = setInterval(async () => {
     try {
       setupStatus.value = await api.getStatus()
+      operator.recordStatus(setupStatus.value)
       if (setupStatus.value.datasets_ready && !setupStatus.value.datasets_downloading) {
         clearInterval(statusPollInterval!)
         statusPollInterval = null
@@ -114,6 +137,10 @@ function startStatusPolling() {
     } catch { /* ignore transient poll errors */ }
   }, 3000)
 }
+
+watch(showSetupWizard, (show) => {
+  if (show) startStatusPolling()
+})
 
 async function handleSetupStart(imdbUrl: string | undefined, file: File | undefined) {
   if (file) {
@@ -128,7 +155,7 @@ async function handleSetupStart(imdbUrl: string | undefined, file: File | undefi
     await recommendations.generate(false, imdbUrl)
   }
   if (!recommendations.error) {
-    showSetupWizard.value = false
+    needsSetup.value = false
   }
 }
 
@@ -138,6 +165,11 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
+  unmounted = true
+  if (statusRetryTimer) {
+    clearTimeout(statusRetryTimer)
+    statusRetryTimer = null
+  }
   contentEl.value?.removeEventListener('scroll', onScroll)
   if (statusPollInterval) {
     clearInterval(statusPollInterval)
@@ -196,50 +228,66 @@ onUnmounted(() => {
         @remove-excluded-language="removeExcludedLanguageAndApply"
       />
 
-      <!-- Sort bar -->
-      <div data-e2e="sort-bar" class="d-flex align-center ga-2 mb-2">
-        <span data-e2e="recommendations-result-count" class="text-caption text-medium-emphasis">Showing {{ recommendations.currentList.length }}</span>
-        <v-spacer />
-        <v-select
-          v-model="recommendations.sortBy[recommendations.tab]"
-          :items="sortOptions"
-          data-e2e="recommendations-sort-select"
-          item-title="label"
-          item-value="value"
-          density="compact"
-          hide-details
-          variant="outlined"
-          class="sort-select"
-          prepend-inner-icon="mdi-sort"
-        />
-        <v-btn-toggle v-model="gridDense" data-e2e="grid-density-toggle" density="compact" variant="outlined" mandatory>
-          <v-btn data-e2e="grid-density-comfortable" :value="false" icon="mdi-view-grid-outline" size="small" />
-          <v-btn data-e2e="grid-density-dense" :value="true" icon="mdi-view-grid" size="small" />
-        </v-btn-toggle>
-      </div>
-
       <!-- Error -->
       <v-alert v-if="recommendations.error" data-e2e="alert-error" type="error" closable class="mb-4" @click:close="recommendations.clearError()">
         {{ recommendations.error }}
       </v-alert>
 
-      <CategoryTabs
-        v-model="recommendations.tab"
-        :movie-count="recommendations.data?.movies.length ?? 0"
-        :series-count="recommendations.data?.series.length ?? 0"
-        :anime-count="recommendations.data?.anime.length ?? 0"
-      />
+      <!-- First load (and SSR): no count, no empty state until the first read settles -->
+      <div v-if="!recommendations.initialized" data-e2e="initial-loading" class="py-2" aria-busy="true">
+        <div class="d-flex align-center ga-2 mb-4 text-medium-emphasis">
+          <v-progress-circular indeterminate size="18" width="2" color="primary" />
+          <span class="text-body-2">Loading recommendations…</span>
+        </div>
+        <div class="card-grid">
+          <v-skeleton-loader v-for="i in 6" :key="i" type="card" />
+        </div>
+      </div>
 
-      <RecommendationGrid
-        :items="recommendations.currentList"
-        :loading="recommendations.loading"
-        :has-data="!!recommendations.data"
-        :grid-dense="gridDense"
-        @generate="recommendations.generate(false)"
-        @dismissed="recommendations.handleDismissed"
-        @exclude-genre="handleExcludeGenre"
-        @include-language="handleIncludeLanguage"
-      />
+      <template v-else>
+        <!-- Sort bar -->
+        <div data-e2e="sort-bar" class="d-flex align-center ga-2 mb-2">
+          <span data-e2e="recommendations-result-count" class="text-caption text-medium-emphasis">Showing {{ recommendations.currentList.length }}</span>
+          <v-spacer />
+          <v-select
+            v-model="recommendations.sortBy[recommendations.tab]"
+            :items="sortOptions"
+            data-e2e="recommendations-sort-select"
+            item-title="label"
+            item-value="value"
+            density="compact"
+            hide-details
+            variant="outlined"
+            class="sort-select"
+            prepend-inner-icon="mdi-sort"
+          />
+          <v-btn-toggle v-model="gridDense" data-e2e="grid-density-toggle" density="compact" variant="outlined" mandatory>
+            <v-btn data-e2e="grid-density-comfortable" :value="false" icon="mdi-view-grid-outline" size="small" />
+            <v-btn data-e2e="grid-density-dense" :value="true" icon="mdi-view-grid" size="small" />
+          </v-btn-toggle>
+        </div>
+
+        <CategoryTabs
+          v-model="recommendations.tab"
+          :movie-count="recommendations.data?.movies.length ?? 0"
+          :series-count="recommendations.data?.series.length ?? 0"
+          :anime-count="recommendations.data?.anime.length ?? 0"
+        />
+
+        <RecommendationGrid
+          :items="recommendations.currentList"
+          :loading="recommendations.loading"
+          :has-data="!!recommendations.data"
+          :grid-dense="gridDense"
+          :is-operator="operator.isOperator.value"
+          :not-generated="recommendations.notGenerated"
+          :has-error="!!recommendations.error"
+          @generate="recommendations.generate(false)"
+          @dismissed="recommendations.handleDismissed"
+          @exclude-genre="handleExcludeGenre"
+          @include-language="handleIncludeLanguage"
+        />
+      </template>
 
       <!-- Scroll-to-top FAB -->
       <v-btn
@@ -272,6 +320,12 @@ onUnmounted(() => {
 
 .sort-select {
   max-width: 180px;
+}
+
+.card-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 360px), 1fr));
+  gap: 16px;
 }
 
 .content-area {

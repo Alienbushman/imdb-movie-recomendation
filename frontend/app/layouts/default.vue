@@ -128,6 +128,7 @@ onMounted(() => {
     </v-app-bar>
 
     <v-main>
+      <OperatorPrompt />
       <slot />
     </v-main>
   </v-app>

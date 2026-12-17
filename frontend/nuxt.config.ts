@@ -5,10 +5,9 @@ export default defineNuxtConfig({
 
   app: {
     head: {
-      link: [
-        { rel: 'icon', type: 'image/svg+xml', href: '/favicon.svg' },
-        { rel: 'icon', type: 'image/x-icon', href: '/favicon.ico' },
-      ],
+      // Pages that set their own title replace this one; the index keeps it.
+      // Favicon links are added in app.vue, where the runtime base URL is known.
+      title: 'Movie Recommendations',
     },
   },
 

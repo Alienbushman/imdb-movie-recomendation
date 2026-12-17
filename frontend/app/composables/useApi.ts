@@ -1,18 +1,85 @@
-import type { RecommendationFilters, RecommendationResponse, DismissResponse, DismissedListResponse, PipelineStatus, TitleSearchResult, SimilarResponse, PersonSearchResult, PersonTitlesResponse, WatchlistResponse, WatchlistListResponse, TitleMedia, FeedbackEntry, FeedbackKind, FeedbackListResponse, TasteProfileResponse } from '../types'
+import type { ApiError, RecommendationFilters, RecommendationResponse, DismissResponse, DismissedListResponse, PipelineStatus, TitleSearchResult, SimilarResponse, PersonSearchResult, PersonTitlesResponse, WatchlistResponse, WatchlistListResponse, TitleMedia, FeedbackEntry, FeedbackKind, FeedbackListResponse, TasteProfileResponse } from '../types'
+
+// The one non-GET route the API leaves public: it is how visitors read results
+// (it queries the last run's scores and never starts work). See docs/operator.md.
+const PUBLIC_WRITES = new Set(['/recommendations/filter'])
+
+function formatWait(seconds: number): string {
+  if (seconds < 60) return `${seconds} s`
+  const minutes = Math.ceil(seconds / 60)
+  return `${seconds} s (about ${minutes} min)`
+}
+
+function statusOf(e: unknown): number | undefined {
+  const err = e as ApiError
+  return err?.status ?? err?.statusCode ?? err?.response?.status
+}
+
+// Retry-After from a 429, in whole seconds (the API sends an integer >= 1).
+export function retryAfterSeconds(e: unknown): number | null {
+  const raw = (e as ApiError)?.response?.headers?.get?.('retry-after')
+  const n = raw == null ? Number.NaN : Number(raw)
+  return Number.isFinite(n) && n > 0 ? Math.ceil(n) : null
+}
+
+// What to tell the operator when a gated call fails, or null for any other failure.
+export function operatorErrorMessage(e: unknown): string | null {
+  const err = e as ApiError
+  if (err?.operatorMessage) return err.operatorMessage
+  switch (statusOf(e)) {
+    case 401:
+      return 'The operator token was rejected: unlock again with ?operator'
+    case 403:
+      return 'Operator actions are disabled on this deployment'
+    case 409:
+      return 'A run is already in progress'
+    case 429: {
+      const wait = retryAfterSeconds(e)
+      return wait
+        ? `Too soon after the last heavy run: try again in ${formatWait(wait)}`
+        : 'Too soon after the last heavy run: try again later'
+    }
+    default:
+      return null
+  }
+}
 
 export function useApi() {
   const config = useRuntimeConfig()
   const baseURL = config.public.apiBase as string
+  const operator = useOperator()
 
   async function fetchApi<T>(path: string, options?: Parameters<typeof $fetch>[1]): Promise<T> {
-    const method = (options?.method as string) || 'GET'
+    const method = ((options?.method as string) || 'GET').toUpperCase()
+    const isWrite = method !== 'GET' && method !== 'HEAD'
     console.log(`[api] ${method} ${path}`, options?.query ?? '')
+    if (isWrite && !PUBLIC_WRITES.has(path) && !operator.isOperator.value) {
+      // Defence in depth: the buttons are hidden and the store refuses too, but no
+      // visitor request may ever reach a gated route from this client.
+      console.warn(`[api] ${method} ${path} — refused: operator mode is locked`)
+      throw Object.assign(new Error('Operator mode is locked'), {
+        operatorMessage: 'Operator mode is locked: unlock it with ?operator',
+      })
+    }
+    const headers = isWrite
+      ? { ...(options?.headers as Record<string, string> | undefined), ...operator.authHeaders() }
+      : options?.headers
     try {
-      const result = await $fetch<T>(path, { baseURL, ...options })
+      const result = await $fetch<T>(path, { baseURL, ...options, headers })
       console.log(`[api] ${method} ${path} — OK`)
       return result
     } catch (e) {
       console.error(`[api] ${method} ${path} — FAILED`, e)
+      const status = statusOf(e)
+      if (isWrite && !PUBLIC_WRITES.has(path) && status != null) {
+        if (status === 401 || status === 403) operator.onRejected(status)
+        const msg = operatorErrorMessage(e)
+        if (msg && e && typeof e === 'object') {
+          try {
+            (e as ApiError).operatorMessage = msg
+          } catch { /* frozen error: callers fall back to operatorErrorMessage() */ }
+        }
+      }
       throw e
     }
   }
