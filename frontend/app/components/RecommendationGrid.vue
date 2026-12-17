@@ -7,6 +7,12 @@ const props = defineProps<{
   loading: boolean
   hasData: boolean
   gridDense: boolean
+  /** Operator mode unlocked: only then may the empty state offer to start a run */
+  isOperator?: boolean
+  /** The backend has nothing generated yet (a read answered 409) */
+  notGenerated?: boolean
+  /** The page already shows an error alert for the failed read */
+  hasError?: boolean
 }>()
 
 const displayItems = computed(() => props.items.map(toCardItem))
@@ -29,8 +35,8 @@ const emit = defineEmits<{
     height="2"
   />
 
-  <!-- Empty state -->
-  <div v-if="!hasData && !loading" data-e2e="empty-state" class="text-center py-16">
+  <!-- Empty state (operator): offers to start a run -->
+  <div v-if="!hasData && !loading && isOperator" data-e2e="empty-state" class="text-center py-16">
     <v-icon size="80" color="primary" class="mb-6 opacity-50">mdi-movie-search</v-icon>
     <h2 class="text-h5 font-weight-bold mb-2">Discover Your Next Favorite</h2>
     <p class="text-body-1 text-medium-emphasis mb-6">
@@ -39,6 +45,16 @@ const emit = defineEmits<{
     <v-btn color="primary" size="large" prepend-icon="mdi-play" @click="emit('generate')">
       Get Started
     </v-btn>
+  </div>
+
+  <!-- Nothing to show a visitor: read-only, never starts a run -->
+  <div v-else-if="!hasData && !loading" data-e2e="visitor-empty-state" class="text-center py-16">
+    <v-icon size="80" color="primary" class="mb-6 opacity-50">mdi-movie-search</v-icon>
+    <template v-if="notGenerated">
+      <h2 data-e2e="not-generated" class="text-h5 font-weight-bold mb-2">Recommendations are being prepared</h2>
+      <p class="text-body-1 text-medium-emphasis">Check back a little later.</p>
+    </template>
+    <p v-else-if="!hasError" class="text-body-1 text-medium-emphasis">No recommendations to show right now.</p>
   </div>
 
   <!-- Loading skeletons -->

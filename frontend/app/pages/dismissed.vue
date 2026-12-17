@@ -2,6 +2,10 @@
 import type { DismissedTitle } from '../types'
 
 const api = useApi()
+// Restoring changes the owner's data: operator only (the API gates it too).
+const { isOperator } = useOperator()
+
+useHead({ title: 'Dismissed · IMDB Recs' })
 
 const dismissedTitles = ref<DismissedTitle[]>([])
 const loading = ref(true)
@@ -32,6 +36,7 @@ async function fetchDismissed() {
 }
 
 async function restore(imdbId: string) {
+  if (!isOperator.value) return
   console.log('[dismissed] restore:', imdbId)
   restoringId.value = imdbId
   try {
@@ -104,7 +109,7 @@ onMounted(fetchDismissed)
           <span v-if="!item.title" class="text-caption text-medium-emphasis">{{ item.imdb_id }}</span>
         </v-list-item-subtitle>
 
-        <template #append>
+        <template v-if="isOperator" #append>
           <v-btn
             :data-e2e="`btn-restore-${item.imdb_id}`"
             size="small"

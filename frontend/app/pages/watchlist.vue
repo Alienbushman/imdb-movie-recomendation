@@ -2,12 +2,17 @@
 import { useWatchlistStore } from '../stores/watchlist'
 
 const store = useWatchlistStore()
+// Removing changes the owner's data: operator only (the API gates it too).
+const { isOperator } = useOperator()
+
+useHead({ title: 'Watchlist · IMDB Recs' })
 
 onMounted(() => {
   store.fetchList()
 })
 
 async function handleRemove(imdbId: string) {
+  if (!isOperator.value) return
   try {
     await store.remove(imdbId)
   } catch {
@@ -122,7 +127,7 @@ async function handleRemove(imdbId: string) {
             </div>
           </v-card-text>
 
-          <v-card-actions>
+          <v-card-actions v-if="isOperator">
             <v-btn
               :data-e2e="`btn-remove-watchlist-${item.imdb_id}`"
               size="small"

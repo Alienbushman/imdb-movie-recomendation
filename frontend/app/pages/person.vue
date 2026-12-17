@@ -7,6 +7,8 @@ import { toPersonCardItem } from '../types'
 const person = usePersonStore()
 const filters = useFiltersStore()
 
+useHead({ title: 'By Person · IMDB Recs' })
+
 // Debounced search
 let _searchTimer: ReturnType<typeof setTimeout> | null = null
 function onSearchUpdate(query: string) {

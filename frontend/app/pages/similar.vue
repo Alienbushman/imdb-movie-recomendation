@@ -7,6 +7,8 @@ import { toSimilarCardItem } from '../types'
 const similar = useSimilarStore()
 const filters = useFiltersStore()
 
+useHead({ title: 'Find Similar · IMDB Recs' })
+
 // Debounced search
 let _searchTimer: ReturnType<typeof setTimeout> | null = null
 function onSearchUpdate(query: string) {
