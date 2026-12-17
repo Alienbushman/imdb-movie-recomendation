@@ -31,7 +31,8 @@ docker compose up --build
 ### 3. Set an operator token
 
 Everything that changes state or starts work (downloads, pipeline runs, uploads,
-dismiss / watchlist / feedback) needs the operator token; reads stay public.
+dismiss / watchlist / feedback) needs the operator token, and so does
+`GET /api/v1/operator/check`, which only validates it; every other read stays public.
 Without a token of at least 24 characters those routes answer 403. Generate one
 and give it to the API process:
 
