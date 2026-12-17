@@ -10,9 +10,12 @@ Personalized movie, series, and anime recommendations based on your IMDB rating 
 
 You have three options (choose one):
 
-- **IMDB URL** (easiest): Use the frontend or pass `imdb_url` to `POST /recommendations` — the backend fetches your ratings automatically
-- **CSV upload**: Export your ratings from IMDB and upload via the frontend or `POST /upload-watchlist`
+- **IMDB URL** (easiest): pass `imdb_url` to `POST /recommendations` — the backend fetches your ratings automatically
+- **CSV upload**: Export your ratings from IMDB and send the file to `POST /upload-watchlist`
 - **Manual placement**: Download the CSV from [IMDB ratings export](https://www.imdb.com/list/ratings/export) and place it at `data/watchlist.csv`
+
+The first two need the operator token (step 3). The bundled frontend does not
+send it yet, so it cannot do either of them (see step 5).
 
 ### 2. Build and start
 
@@ -25,21 +28,42 @@ docker compose up --build
 | API (Swagger docs) | http://localhost:8562/docs |
 | Frontend | http://localhost:9137 |
 
-### 3. Download IMDB datasets (first time only)
+### 3. Set an operator token
+
+Everything that changes state or starts work (downloads, pipeline runs, uploads,
+dismiss / watchlist / feedback) needs the operator token, and so does
+`GET /api/v1/operator/check`, which only validates it; every other read stays public.
+Without a token of at least 24 characters those routes answer 403. Generate one
+and give it to the API process:
 
 ```bash
-curl -X POST http://localhost:8562/api/v1/download-datasets
+export IMDB_OPERATOR_TOKEN="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
+```
+
+The bundled `docker-compose.yml` does not pass it through yet; add
+`IMDB_OPERATOR_TOKEN` to the `api` service's `environment` (for example in a
+`docker-compose.override.yml`). Send it as `X-Operator-Token: <token>` or
+`Authorization: Bearer <token>`. The full contract (status codes, the retrain
+cooldown, `GET /api/v1/operator/check`) is in [docs/operator.md](docs/operator.md).
+
+### 4. Download IMDB datasets (first time only)
+
+```bash
+curl -X POST -H "X-Operator-Token: $IMDB_OPERATOR_TOKEN" http://localhost:8562/api/v1/download-datasets
 ```
 
 This fetches ~1 GB of IMDB bulk data into `data/datasets/` on your host (mounted as a volume, so it persists across container restarts). Includes title metadata, ratings, cast/crew, and person names.
 
-### 4. Generate recommendations
+### 5. Generate recommendations
 
 ```bash
-curl -X POST http://localhost:8562/api/v1/recommendations
+curl -X POST -H "X-Operator-Token: $IMDB_OPERATOR_TOKEN" http://localhost:8562/api/v1/recommendations
 ```
 
-Or use the frontend at http://localhost:9137 — click "Generate Recommendations".
+The bundled frontend at http://localhost:9137 cannot start a run until it sends
+the operator token, and it does not send one yet: its Generate button gets 403
+while no token is configured and 401 once one is. Use the `curl` command above;
+[docs/operator.md](docs/operator.md) is the contract a client has to follow.
 
 ---
 
@@ -69,28 +93,31 @@ npm run dev
 
 The frontend dev server runs on http://localhost:3000 and proxies API requests to `localhost:8562`.
 
-Then follow steps 3 and 4 above to download datasets and generate recommendations.
+Then follow steps 3 to 5 above to set the operator token, download datasets and generate recommendations.
 
 ---
 
 ## API reference
 
-Interactive docs (Swagger UI) are at `/docs`. ReDoc is at `/redoc`.
+Interactive docs (Swagger UI) are at `/docs`. ReDoc is at `/redoc`. Routes marked
+*operator* need the operator token (see [docs/operator.md](docs/operator.md)).
 
 | Method | Endpoint | Tag | Description |
 |--------|----------|-----|-------------|
 | GET | `/health` | Setup | Health check |
-| POST | `/api/v1/download-datasets` | Setup | Download IMDB dataset files (~1 GB, run once) |
-| GET | `/api/v1/status` | Setup | Pipeline state: titles loaded, model trained, last run |
-| POST | `/api/v1/recommendations` | Recommendations | Run full pipeline, return all categories |
-| POST | `/api/v1/recommendations?retrain=true` | Recommendations | Force-retrain the taste model |
-| GET | `/api/v1/recommendations/movies` | Recommendations | Movie recommendations only |
-| GET | `/api/v1/recommendations/series` | Recommendations | Series recommendations only |
-| GET | `/api/v1/recommendations/anime` | Recommendations | Anime recommendations only |
-| POST | `/api/v1/recommendations/filter` | Recommendations | Re-filter cached scores (no pipeline re-run) |
-| POST | `/api/v1/upload-watchlist` | Setup | Upload IMDB ratings CSV manually |
-| POST | `/api/v1/dismiss/{imdb_id}` | Dismiss | Dismiss a title permanently |
-| DELETE | `/api/v1/dismiss/{imdb_id}` | Dismiss | Restore a dismissed title |
+| POST | `/api/v1/download-datasets` | Setup | *operator* — Download IMDB dataset files (~1 GB, run once) |
+| GET | `/api/v1/status` | Setup | Pipeline state: titles loaded, model trained, last run, `operator_enabled` |
+| GET | `/api/v1/operator/check` | Setup | *operator* — 204 if the token is valid, 401 if not, 403 if disabled |
+| POST | `/api/v1/recommendations` | Recommendations | *operator* — Run full pipeline, return all categories |
+| POST | `/api/v1/recommendations?retrain=true` | Recommendations | *operator* — Force-retrain the taste model (cooldown: 429 + `Retry-After`) |
+| POST | `/api/v1/recommendations/start` | Recommendations | *operator* — Start the pipeline in the background (202) |
+| GET | `/api/v1/recommendations/movies` | Recommendations | Movie recommendations only (409 until generated) |
+| GET | `/api/v1/recommendations/series` | Recommendations | Series recommendations only (409 until generated) |
+| GET | `/api/v1/recommendations/anime` | Recommendations | Anime recommendations only (409 until generated) |
+| POST | `/api/v1/recommendations/filter` | Recommendations | Re-filter cached scores (no pipeline re-run; public) |
+| POST | `/api/v1/upload-watchlist` | Setup | *operator* — Upload IMDB ratings CSV manually |
+| POST | `/api/v1/dismiss/{imdb_id}` | Dismiss | *operator* — Dismiss a title permanently |
+| DELETE | `/api/v1/dismiss/{imdb_id}` | Dismiss | *operator* — Restore a dismissed title |
 | GET | `/api/v1/dismissed` | Dismiss | List all dismissed IDs |
 
 ### Filtering

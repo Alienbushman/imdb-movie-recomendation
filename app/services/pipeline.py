@@ -1,8 +1,11 @@
 import logging
+import math
+import os
 import threading
 import time
 from datetime import UTC, datetime
 
+from app.core.auth import operator_enabled
 from app.core.config import PROJECT_ROOT, get_settings
 from app.models.schemas import (
     CandidateTitle,
@@ -24,8 +27,6 @@ from app.services.scrape import fetch_imdb_ratings_csv, save_ratings_csv
 
 logger = logging.getLogger(__name__)
 
-_lock = threading.Lock()
-
 # In-memory state — lightweight only; large collections live in scored_candidates.db
 _state: dict = {
     "model": None,
@@ -37,8 +38,10 @@ _state: dict = {
     "last_run": None,
 }
 
-# Progress tracking for async pipeline runs. Guarded by _progress_lock so
-# HTTP handlers can read status without blocking on the pipeline's own lock.
+# Progress of the current or most recent pipeline run, sync or async. Guarded by
+# _progress_lock so HTTP handlers can read status without waiting on a run.
+# _progress["running"] is also the single-flight slot: _claim_run_slot() sets it
+# atomically, so at most one run (sync or async) executes at a time.
 _progress_lock = threading.Lock()
 _progress: dict = {
     "running": False,
@@ -48,6 +51,98 @@ _progress: dict = {
     "started_at": None,
     "finished_at": None,
 }
+
+# Cooldown between heavy runs (retrain, force or imdb_url), in seconds. Read from
+# the environment per request; 0 disables it, and an unusable value means the
+# default. The last accepted heavy start is kept in memory only (guarded by
+# _progress_lock), so a restart clears it.
+RETRAIN_COOLDOWN_ENV = "IMDB_RETRAIN_COOLDOWN_S"
+DEFAULT_RETRAIN_COOLDOWN_S = 900
+_last_heavy_start: float | None = None  # time.monotonic() at acceptance
+
+
+class PipelineBusyError(Exception):
+    """A pipeline run (sync or async) is already in progress. Maps to HTTP 409."""
+
+    def __init__(self) -> None:
+        super().__init__("A pipeline run is already in progress.")
+
+
+class PipelineCooldownError(Exception):
+    """A heavy run was accepted too recently. Maps to HTTP 429 + Retry-After."""
+
+    def __init__(self, retry_after: int) -> None:
+        self.retry_after = retry_after
+        super().__init__(
+            "A retrain, forced or IMDb-fetch run was started recently; "
+            f"try again in {retry_after} s."
+        )
+
+
+def retrain_cooldown_seconds() -> int:
+    """The heavy-run cooldown from IMDB_RETRAIN_COOLDOWN_S (default 900, 0 = off)."""
+    raw = os.environ.get(RETRAIN_COOLDOWN_ENV, "").strip()
+    if not raw:
+        return DEFAULT_RETRAIN_COOLDOWN_S
+    try:
+        value = int(raw)
+    except ValueError:
+        value = -1
+    if value < 0:
+        logger.warning(
+            "%s=%r is not a whole number of seconds >= 0; using the default %d",
+            RETRAIN_COOLDOWN_ENV,
+            raw,
+            DEFAULT_RETRAIN_COOLDOWN_S,
+        )
+        return DEFAULT_RETRAIN_COOLDOWN_S
+    return value
+
+
+def is_heavy_run(retrain: bool, imdb_url: str | None, force: bool) -> bool:
+    """Whether a run bypasses the cached-results fast path and does real work."""
+    return bool(retrain or force or imdb_url is not None)
+
+
+def _claim_run_slot(heavy: bool) -> None:
+    """Atomically claim the single pipeline slot, or raise without side effects.
+
+    Raises PipelineBusyError while any run is in progress, and
+    PipelineCooldownError for a heavy run within the cooldown of the last
+    accepted heavy run. A heavy run's start is recorded here, at acceptance, so
+    a run that later fails still counts.
+    """
+    global _last_heavy_start
+    with _progress_lock:
+        if _progress["running"]:
+            raise PipelineBusyError()
+        if heavy:
+            now = time.monotonic()
+            cooldown = retrain_cooldown_seconds()
+            if cooldown > 0 and _last_heavy_start is not None:
+                remaining = _last_heavy_start + cooldown - now
+                if remaining > 0:
+                    raise PipelineCooldownError(max(1, math.ceil(remaining)))
+            _last_heavy_start = now
+        _progress.update(
+            running=True,
+            step=1,
+            step_label="Starting…",
+            error=None,
+            started_at=datetime.now(UTC).isoformat(),
+            finished_at=None,
+        )
+
+
+def _release_run_slot(error: str | None) -> None:
+    """Record how the run ended and free the slot."""
+    _set_progress(
+        running=False,
+        step=None,
+        step_label=None if error else "Complete",
+        error=error,
+        finished_at=datetime.now(UTC).isoformat(),
+    )
 
 
 def _set_progress(**kwargs) -> None:
@@ -66,36 +161,30 @@ def start_pipeline_async(
     filters: RecommendationFilters | None = None,
     imdb_url: str | None = None,
     force: bool = False,
-) -> bool:
-    """Kick off the pipeline in a background thread.
+) -> None:
+    """Kick off the pipeline in a background thread and return at once.
 
-    Returns False if another run is already in progress (so the caller can
-    signal 409). Progress can then be polled via ``get_progress()``.
+    Raises PipelineBusyError if a run (sync or async) is already in progress and
+    PipelineCooldownError if a heavy run is refused by the cooldown; nothing is
+    started in either case. Progress can be polled via ``get_progress()``.
     """
-    with _progress_lock:
-        if _progress["running"]:
-            return False
-        _progress.update(
-            running=True,
-            step=1,
-            step_label="Starting…",
-            error=None,
-            started_at=datetime.now(UTC).isoformat(),
-            finished_at=None,
-        )
+    _claim_run_slot(is_heavy_run(retrain, imdb_url, force))
 
     def _run() -> None:
+        error = None
         try:
-            run_pipeline(retrain=retrain, filters=filters, imdb_url=imdb_url, force=force)
-            _set_progress(step=None, step_label="Complete", error=None)
-        except Exception as e:
+            _execute_pipeline(retrain=retrain, filters=filters, imdb_url=imdb_url, force=force)
+        except BaseException as e:  # record any failure; it only ends this thread
             logger.exception("Async pipeline failed")
-            _set_progress(step=None, step_label=None, error=str(e))
+            error = str(e) or type(e).__name__
         finally:
-            _set_progress(running=False, finished_at=datetime.now(UTC).isoformat())
+            _release_run_slot(error)
 
-    threading.Thread(target=_run, daemon=True).start()
-    return True
+    try:
+        threading.Thread(target=_run, daemon=True).start()
+    except BaseException:
+        _release_run_slot("could not start the pipeline thread")
+        raise
 
 
 def run_pipeline(
@@ -104,7 +193,30 @@ def run_pipeline(
     imdb_url: str | None = None,
     force: bool = False,
 ) -> RecommendationResponse:
-    """Execute the full recommendation pipeline.
+    """Run the pipeline synchronously and return its recommendations.
+
+    Shares the single run slot with ``start_pipeline_async``: raises
+    PipelineBusyError at once when a run is in progress (instead of queueing
+    behind it) and PipelineCooldownError for a heavy run inside the cooldown.
+    """
+    _claim_run_slot(is_heavy_run(retrain, imdb_url, force))
+    error = None
+    try:
+        return _execute_pipeline(retrain=retrain, filters=filters, imdb_url=imdb_url, force=force)
+    except BaseException as e:
+        error = str(e) or type(e).__name__
+        raise
+    finally:
+        _release_run_slot(error)
+
+
+def _execute_pipeline(
+    retrain: bool = False,
+    filters: RecommendationFilters | None = None,
+    imdb_url: str | None = None,
+    force: bool = False,
+) -> RecommendationResponse:
+    """Execute the full recommendation pipeline. The caller holds the run slot.
 
     1. Ingest IMDB export
     2. Load candidates from IMDB datasets (reordered before model for taste profile)
@@ -112,219 +224,211 @@ def run_pipeline(
     4. Score all candidates, write to SQLite, cache lightweight state
     5. Filter and return grouped recommendations
     """
-    if not _lock.acquire(timeout=300):
-        raise RuntimeError("Pipeline is already running — try again later.")
-    try:
-        from app.services.scored_store import has_scored_results
+    from app.services.scored_store import has_scored_results
 
-        if not force and not retrain and imdb_url is None:
-            if has_scored_results():
-                logger.info(
-                    "Scored DB already populated and no new data — returning cached results"
-                )
-                return get_recommendations_from_db(filters=filters)
+    if not is_heavy_run(retrain, imdb_url, force):
+        if has_scored_results():
+            logger.info("Scored DB already populated and no new data — returning cached results")
+            return get_recommendations_from_db(filters=filters)
 
-        pipeline_start = time.perf_counter()
-        settings = get_settings()
-        logger.info("Pipeline started (retrain=%s, filters=%s)", retrain, filters is not None)
+    pipeline_start = time.perf_counter()
+    settings = get_settings()
+    logger.info("Pipeline started (retrain=%s, filters=%s)", retrain, filters is not None)
 
-        # Step 1: Ingest
-        if imdb_url:
-            _set_progress(step=1, step_label="Fetching your IMDB ratings…")
-        else:
-            _set_progress(step=1, step_label="Loading your watchlist…")
-        logger.info("Step 1/4: Ingesting watchlist")
-        t0 = time.perf_counter()
-        if imdb_url:
-            logger.info("Step 1/4: Fetching ratings CSV from IMDB URL")
-            csv_content = fetch_imdb_ratings_csv(imdb_url)
-            watchlist_path = PROJECT_ROOT / settings.data.watchlist_path
-            save_ratings_csv(csv_content, watchlist_path)
-            titles = load_watchlist(csv_content=csv_content)
-        else:
-            titles = load_watchlist()
-        seen_ids = get_seen_imdb_ids(titles)
+    # Step 1: Ingest
+    if imdb_url:
+        _set_progress(step=1, step_label="Fetching your IMDB ratings…")
+    else:
+        _set_progress(step=1, step_label="Loading your watchlist…")
+    logger.info("Step 1/4: Ingesting watchlist")
+    t0 = time.perf_counter()
+    if imdb_url:
+        logger.info("Step 1/4: Fetching ratings CSV from IMDB URL")
+        csv_content = fetch_imdb_ratings_csv(imdb_url)
+        watchlist_path = PROJECT_ROOT / settings.data.watchlist_path
+        save_ratings_csv(csv_content, watchlist_path)
+        titles = load_watchlist(csv_content=csv_content)
+    else:
+        titles = load_watchlist()
+    seen_ids = get_seen_imdb_ids(titles)
 
-        # Merge dismissed into exclusion set so candidates are skipped before scoring
-        dismissed = get_dismissed_ids()
-        all_excluded = seen_ids | dismissed
+    # Merge dismissed into exclusion set so candidates are skipped before scoring
+    dismissed = get_dismissed_ids()
+    all_excluded = seen_ids | dismissed
+    logger.info(
+        "Step 1/4 completed in %.2fs — %d rated titles, %d seen + %d dismissed = %d excluded",
+        time.perf_counter() - t0,
+        len(titles),
+        len(seen_ids),
+        len(dismissed),
+        len(all_excluded),
+    )
+
+    # Step 2: Load candidates (before model so we get rated person data for taste)
+    _set_progress(step=2, step_label="Loading candidates from IMDB datasets…")
+    logger.info("Step 2/4: Loading candidates from IMDB datasets")
+    t0 = time.perf_counter()
+    candidates, rated_actors, rated_writers, rated_composers, rated_cinematographers = (
+        load_candidates_from_datasets(all_excluded)
+    )
+    logger.info(
+        "Step 2/4 completed in %.2fs — %d candidates loaded",
+        time.perf_counter() - t0,
+        len(candidates),
+    )
+
+    # On cache hits, rated_actors/composers/cinematographers are None.
+    # Load them separately so actors like Paul Newman get indexed in title_people.
+    if rated_actors is None:
+        logger.info("Step 2/4: Cache hit — loading crew for %d rated titles", len(titles))
+        rated_actors, rated_composers, rated_cinematographers = load_crew_for_rated_titles(
+            [t.imdb_id for t in titles]
+        )
+
+    # Step 3: Train or load model
+    _set_progress(
+        step=3,
+        step_label=("Training taste model…" if retrain else "Preparing taste model…"),
+    )
+    logger.info("Step 3/4: Preparing taste model (retrain=%s)", retrain)
+    t0 = time.perf_counter()
+    loaded = None if retrain else load_taste_model()
+    if loaded is not None:
+        model, feature_names, taste = loaded
+        mae = None
         logger.info(
-            "Step 1/4 completed in %.2fs — %d rated titles, %d seen + %d dismissed = %d excluded",
+            "Step 3/4 completed in %.2fs — loaded existing model (%d features)",
             time.perf_counter() - t0,
-            len(titles),
-            len(seen_ids),
-            len(dismissed),
-            len(all_excluded),
+            len(feature_names),
         )
+    else:
+        # T2.8 + T3.13: pre-build taste profile so implicit-signal rows can
+        # be constructed from dismissals / feedback. We then rebuild it
+        # inside train_taste_model (cheap) so the trainer remains self-
+        # contained. This avoids a circular dep between
+        # implicit_signals.py and model.py without passing taste twice.
+        from app.services.features import build_taste_profile
+        from app.services.implicit_signals import build_implicit_training_rows
 
-        # Step 2: Load candidates (before model so we get rated person data for taste)
-        _set_progress(step=2, step_label="Loading candidates from IMDB datasets…")
-        logger.info("Step 2/4: Loading candidates from IMDB datasets")
-        t0 = time.perf_counter()
-        candidates, rated_actors, rated_writers, rated_composers, rated_cinematographers = (
-            load_candidates_from_datasets(all_excluded)
+        preview_taste = build_taste_profile(
+            titles,
+            rated_actors,
+            rated_writers,
+            rated_composers,
+            rated_cinematographers,
         )
+        extra_rows = build_implicit_training_rows(preview_taste)
+        model, mae, feature_names, taste = train_taste_model(
+            titles,
+            rated_actors,
+            rated_writers,
+            rated_composers,
+            rated_cinematographers,
+            extra_training_rows=extra_rows,
+        )
+        # T2.7: a fresh model invalidates the leaf-similarity cache.
+        try:
+            from app.services.leaf_similarity import invalidate_leaf_cache
+
+            invalidate_leaf_cache()
+        except Exception:  # noqa: BLE001
+            pass
         logger.info(
-            "Step 2/4 completed in %.2fs — %d candidates loaded",
+            "Step 3/4 completed in %.2fs — trained model (MAE=%.3f, %d features, %d extra rows)",
             time.perf_counter() - t0,
-            len(candidates),
-        )
-
-        # On cache hits, rated_actors/composers/cinematographers are None.
-        # Load them separately so actors like Paul Newman get indexed in title_people.
-        if rated_actors is None:
-            logger.info("Step 2/4: Cache hit — loading crew for %d rated titles", len(titles))
-            rated_actors, rated_composers, rated_cinematographers = load_crew_for_rated_titles(
-                [t.imdb_id for t in titles]
-            )
-
-        # Step 3: Train or load model
-        _set_progress(
-            step=3,
-            step_label=("Training taste model…" if retrain else "Preparing taste model…"),
-        )
-        logger.info("Step 3/4: Preparing taste model (retrain=%s)", retrain)
-        t0 = time.perf_counter()
-        loaded = None if retrain else load_taste_model()
-        if loaded is not None:
-            model, feature_names, taste = loaded
-            mae = None
-            logger.info(
-                "Step 3/4 completed in %.2fs — loaded existing model (%d features)",
-                time.perf_counter() - t0,
-                len(feature_names),
-            )
-        else:
-            # T2.8 + T3.13: pre-build taste profile so implicit-signal rows can
-            # be constructed from dismissals / feedback. We then rebuild it
-            # inside train_taste_model (cheap) so the trainer remains self-
-            # contained. This avoids a circular dep between
-            # implicit_signals.py and model.py without passing taste twice.
-            from app.services.features import build_taste_profile
-            from app.services.implicit_signals import build_implicit_training_rows
-
-            preview_taste = build_taste_profile(
-                titles,
-                rated_actors,
-                rated_writers,
-                rated_composers,
-                rated_cinematographers,
-            )
-            extra_rows = build_implicit_training_rows(preview_taste)
-            model, mae, feature_names, taste = train_taste_model(
-                titles,
-                rated_actors,
-                rated_writers,
-                rated_composers,
-                rated_cinematographers,
-                extra_training_rows=extra_rows,
-            )
-            # T2.7: a fresh model invalidates the leaf-similarity cache.
-            try:
-                from app.services.leaf_similarity import invalidate_leaf_cache
-
-                invalidate_leaf_cache()
-            except Exception:  # noqa: BLE001
-                pass
-            logger.info(
-                "Step 3/4 completed in %.2fs — trained model "
-                "(MAE=%.3f, %d features, %d extra rows)",
-                time.perf_counter() - t0,
-                mae,
-                len(feature_names),
-                len(extra_rows),
-            )
-
-        # Step 4: Score and recommend
-        _set_progress(step=4, step_label="Scoring and ranking titles…")
-        logger.info("Step 4/4: Scoring and ranking %d candidates", len(candidates))
-        t0 = time.perf_counter()
-        response, scored, _importances = build_recommendations(
-            model,
-            feature_names,
-            candidates,
-            seen_ids,
             mae,
-            filters=filters,
-            rated_titles=titles,
-            taste=taste,
-        )
-        logger.info(
-            "Step 4/4 completed in %.2fs — %d movies, %d series, %d anime",
-            time.perf_counter() - t0,
-            len(response.movies),
-            len(response.series),
-            len(response.anime),
+            len(feature_names),
+            len(extra_rows),
         )
 
-        # Persist all scored candidates to SQLite for subsequent GET requests
-        from app.services.scored_store import save_scored, write_people, write_rated_titles
+    # Step 4: Score and recommend
+    _set_progress(step=4, step_label="Scoring and ranking titles…")
+    logger.info("Step 4/4: Scoring and ranking %d candidates", len(candidates))
+    t0 = time.perf_counter()
+    response, scored, _importances = build_recommendations(
+        model,
+        feature_names,
+        candidates,
+        seen_ids,
+        mae,
+        filters=filters,
+        rated_titles=titles,
+        taste=taste,
+    )
+    logger.info(
+        "Step 4/4 completed in %.2fs — %d movies, %d series, %d anime",
+        time.perf_counter() - t0,
+        len(response.movies),
+        len(response.series),
+        len(response.anime),
+    )
 
-        scored_candidates = [(c, s) for c, _, s in scored]
-        save_scored(scored_candidates)
-        write_rated_titles(titles)
+    # Persist all scored candidates to SQLite for subsequent GET requests
+    from app.services.scored_store import save_scored, write_people, write_rated_titles
 
-        # Populate people and title_people tables for the person browse feature
-        people_map: dict[str, dict] = {}
-        title_people_rows: list[dict] = []
-        for candidate, _score in scored_candidates:
-            for role, names in [
-                ("director", candidate.directors),
-                ("actor", candidate.actors),
-                ("writer", candidate.writers),
-                ("composer", candidate.composers),
-                ("cinematographer", candidate.cinematographers),
-            ]:
-                for name in names:
-                    name_id = name.lower()
-                    if name_id not in people_map:
-                        people_map[name_id] = {"name_id": name_id, "name": name}
-                    title_people_rows.append(
-                        {"imdb_id": candidate.imdb_id, "name_id": name_id, "role": role}
-                    )
-        # Index all crew roles from rated titles so person search finds actors/writers/etc.
-        # directors and writers come from the IMDB CSV (always available).
-        # actors/composers/cinematographers come from the dataset build (None on cache hits).
-        for rated in titles:
-            rated_role_lists: list[tuple[str, list[str]]] = [
-                ("director", rated.directors),
-                ("writer", rated.writers),
-            ]
-            if rated_actors is not None:
-                rated_role_lists.append(("actor", rated_actors.get(rated.imdb_id, [])))
-            if rated_composers is not None:
-                rated_role_lists.append(("composer", rated_composers.get(rated.imdb_id, [])))
-            if rated_cinematographers is not None:
-                rated_role_lists.append(
-                    ("cinematographer", rated_cinematographers.get(rated.imdb_id, []))
+    scored_candidates = [(c, s) for c, _, s in scored]
+    save_scored(scored_candidates)
+    write_rated_titles(titles)
+
+    # Populate people and title_people tables for the person browse feature
+    people_map: dict[str, dict] = {}
+    title_people_rows: list[dict] = []
+    for candidate, _score in scored_candidates:
+        for role, names in [
+            ("director", candidate.directors),
+            ("actor", candidate.actors),
+            ("writer", candidate.writers),
+            ("composer", candidate.composers),
+            ("cinematographer", candidate.cinematographers),
+        ]:
+            for name in names:
+                name_id = name.lower()
+                if name_id not in people_map:
+                    people_map[name_id] = {"name_id": name_id, "name": name}
+                title_people_rows.append(
+                    {"imdb_id": candidate.imdb_id, "name_id": name_id, "role": role}
                 )
-            for role, names in rated_role_lists:
-                for name in names:
-                    name_id = name.lower()
-                    if name_id not in people_map:
-                        people_map[name_id] = {"name_id": name_id, "name": name}
-                    title_people_rows.append(
-                        {"imdb_id": rated.imdb_id, "name_id": name_id, "role": role}
-                    )
+    # Index all crew roles from rated titles so person search finds actors/writers/etc.
+    # directors and writers come from the IMDB CSV (always available).
+    # actors/composers/cinematographers come from the dataset build (None on cache hits).
+    for rated in titles:
+        rated_role_lists: list[tuple[str, list[str]]] = [
+            ("director", rated.directors),
+            ("writer", rated.writers),
+        ]
+        if rated_actors is not None:
+            rated_role_lists.append(("actor", rated_actors.get(rated.imdb_id, [])))
+        if rated_composers is not None:
+            rated_role_lists.append(("composer", rated_composers.get(rated.imdb_id, [])))
+        if rated_cinematographers is not None:
+            rated_role_lists.append(
+                ("cinematographer", rated_cinematographers.get(rated.imdb_id, []))
+            )
+        for role, names in rated_role_lists:
+            for name in names:
+                name_id = name.lower()
+                if name_id not in people_map:
+                    people_map[name_id] = {"name_id": name_id, "name": name}
+                title_people_rows.append(
+                    {"imdb_id": rated.imdb_id, "name_id": name_id, "role": role}
+                )
 
-        write_people(list(people_map.values()), title_people_rows)
+    write_people(list(people_map.values()), title_people_rows)
 
-        # Cache lightweight state only — large collections are in scored_candidates.db
-        _state.update(
-            model=model,
-            feature_names=feature_names,
-            mae=mae,
-            taste_profile=taste,
-            titles=titles,
-            seen_ids=seen_ids,
-            last_run=datetime.now(UTC).isoformat(),
-        )
+    # Cache lightweight state only — large collections are in scored_candidates.db
+    _state.update(
+        model=model,
+        feature_names=feature_names,
+        mae=mae,
+        taste_profile=taste,
+        titles=titles,
+        seen_ids=seen_ids,
+        last_run=datetime.now(UTC).isoformat(),
+    )
 
-        total = time.perf_counter() - pipeline_start
-        logger.info("Pipeline finished in %.2fs", total)
-        return response
-    finally:
-        _lock.release()
+    total = time.perf_counter() - pipeline_start
+    logger.info("Pipeline finished in %.2fs", total)
+    return response
 
 
 def get_recommendations_from_db(
@@ -520,4 +624,5 @@ def get_pipeline_status() -> PipelineStatus:
         pipeline_step_label=progress["step_label"],
         pipeline_error=progress["error"],
         pipeline_started_at=progress["started_at"],
+        operator_enabled=operator_enabled(),
     )

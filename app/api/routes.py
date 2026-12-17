@@ -2,8 +2,9 @@ import json
 import logging
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, File, HTTPException, Path, Query, UploadFile
+from fastapi import APIRouter, Depends, File, HTTPException, Path, Query, Response, UploadFile
 
+from app.core.auth import require_operator
 from app.core.config import PROJECT_ROOT, get_settings
 from app.models.schemas import (
     FEEDBACK_KIND_VALUES,
@@ -34,6 +35,8 @@ from app.services.dismissed import (
     restore_title,
 )
 from app.services.pipeline import (
+    PipelineBusyError,
+    PipelineCooldownError,
     ensure_datasets,
     get_pipeline_status,
     get_recommendations_from_db,
@@ -58,6 +61,46 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
+# Every route that writes state or starts heavy work depends on require_operator
+# (see app/core/auth.py and docs/operator.md). POST /recommendations/filter is the
+# one non-GET route left public: it is the visitors' read path and only queries
+# the scored DB.
+_OPERATOR_ONLY = [Depends(require_operator)]
+_OPERATOR_RESPONSES: dict[int | str, dict] = {
+    401: {"description": "Operator token missing or wrong."},
+    403: {"description": "Operator actions are disabled on this deployment."},
+}
+_RUN_REFUSED_RESPONSES: dict[int | str, dict] = {
+    409: {"description": "A pipeline run (sync or async) is already in progress."},
+    429: {
+        "description": (
+            "A retrain, force or imdb_url run was accepted less than "
+            "IMDB_RETRAIN_COOLDOWN_S seconds ago; see the Retry-After header."
+        ),
+    },
+}
+_NOT_GENERATED_DETAIL = (
+    "No scored results available. Recommendations have not been generated yet; "
+    "an operator has to run the pipeline first."
+)
+
+
+def _run_refused(e: PipelineBusyError | PipelineCooldownError) -> HTTPException:
+    """Map a refused pipeline run to 409 (busy) or 429 with Retry-After (cooldown)."""
+    if isinstance(e, PipelineCooldownError):
+        return HTTPException(
+            status_code=429,
+            detail=str(e),
+            headers={"Retry-After": str(e.retry_after)},
+        )
+    return HTTPException(status_code=409, detail=str(e))
+
+
+def _require_scored_results() -> None:
+    """409 instead of starting work when nothing has been generated yet."""
+    if not has_scored_results():
+        raise HTTPException(status_code=409, detail=_NOT_GENERATED_DETAIL)
+
 
 # ---------------------------------------------------------------------------
 # Setup
@@ -69,9 +112,11 @@ router = APIRouter()
     response_model=DatasetDownloadResponse,
     summary="Download IMDB dataset files",
     tags=["Setup"],
+    dependencies=_OPERATOR_ONLY,
     responses={
         200: {"description": "Datasets are already present or were downloaded successfully."},
         500: {"description": "Download failed (network error or disk issue)."},
+        **_OPERATOR_RESPONSES,
     },
 )
 def download_datasets():
@@ -111,8 +156,31 @@ def get_status():
     Useful for checking whether the model has been trained and how many
     candidates are loaded, without triggering a full pipeline run.
     `last_run` is `null` if the pipeline has not been run since the server started.
+    `operator_enabled` says whether operator actions are enabled on this deployment.
     """
     return get_pipeline_status()
+
+
+@router.get(
+    "/operator/check",
+    status_code=204,
+    response_class=Response,
+    summary="Check an operator token",
+    tags=["Setup"],
+    dependencies=_OPERATOR_ONLY,
+    responses={
+        204: {"description": "The token is valid; operator actions are available."},
+        **_OPERATOR_RESPONSES,
+    },
+)
+def operator_check() -> Response:
+    """Validate the operator token sent as `X-Operator-Token: <token>` or
+    `Authorization: Bearer <token>`. Changes nothing.
+
+    204 when it is valid, 401 when it is missing or wrong, 403 when operator
+    actions are disabled on this deployment.
+    """
+    return Response(status_code=204, headers={"Cache-Control": "no-store"})
 
 
 # ---------------------------------------------------------------------------
@@ -413,12 +481,15 @@ def get_similar_titles(
     response_model=RecommendationResponse,
     summary="Generate all recommendations",
     tags=["Recommendations"],
+    dependencies=_OPERATOR_ONLY,
     responses={
         200: {"description": "Recommendations generated successfully."},
         404: {
             "description": "IMDB dataset files not found. Call `/download-datasets` first.",
         },
         400: {"description": "Invalid input or configuration error."},
+        **_OPERATOR_RESPONSES,
+        **_RUN_REFUSED_RESPONSES,
     },
 )
 def generate_recommendations(
@@ -458,6 +529,10 @@ def generate_recommendations(
     Results are split into `movies`, `series`, and `anime`.
     The `model_accuracy` field shows the Mean Absolute Error on a held-out test set
     (only present when `retrain=true` or on first run).
+
+    Operator only. Answers 409 at once while another run (sync or async) is in
+    progress, and 429 with `Retry-After` for a `retrain`, `force` or `imdb_url`
+    run inside the `IMDB_RETRAIN_COOLDOWN_S` cooldown.
     """
     logger.info(
         "POST /recommendations — retrain=%s imdb_url=%s filters=%s",
@@ -474,6 +549,9 @@ def generate_recommendations(
             len(result.anime),
         )
         return result
+    except (PipelineBusyError, PipelineCooldownError) as e:
+        logger.info("POST /recommendations — refused: %s", e)
+        raise _run_refused(e) from e
     except FileNotFoundError as e:
         logger.error("POST /recommendations — datasets not found: %s", e)
         raise HTTPException(status_code=404, detail=str(e)) from e
@@ -496,9 +574,11 @@ def generate_recommendations(
     "/recommendations/start",
     summary="Start the recommendation pipeline asynchronously",
     tags=["Recommendations"],
+    dependencies=_OPERATOR_ONLY,
     responses={
         202: {"description": "Pipeline was started; poll GET /status for progress."},
-        409: {"description": "A pipeline run is already in progress."},
+        **_OPERATOR_RESPONSES,
+        **_RUN_REFUSED_RESPONSES,
     },
     status_code=202,
 )
@@ -527,15 +607,21 @@ def start_recommendations(
     observe progress via the ``pipeline_running``, ``pipeline_step``, and
     ``pipeline_step_label`` fields. Once ``pipeline_running`` flips back to
     false, call ``POST /recommendations/filter`` to fetch the scored results.
+
+    Operator only. 409 while another run (sync or async) is in progress; 429 with
+    ``Retry-After`` for a ``retrain``, ``force`` or ``imdb_url`` run inside the
+    ``IMDB_RETRAIN_COOLDOWN_S`` cooldown.
     """
     logger.info(
         "POST /recommendations/start — retrain=%s imdb_url=%s",
         retrain,
         imdb_url,
     )
-    started = start_pipeline_async(retrain=retrain, filters=filters, imdb_url=imdb_url, force=force)
-    if not started:
-        raise HTTPException(status_code=409, detail="A pipeline run is already in progress.")
+    try:
+        start_pipeline_async(retrain=retrain, filters=filters, imdb_url=imdb_url, force=force)
+    except (PipelineBusyError, PipelineCooldownError) as e:
+        logger.info("POST /recommendations/start — refused: %s", e)
+        raise _run_refused(e) from e
     return {"status": "started"}
 
 
@@ -555,17 +641,14 @@ def filter_cached_recommendations(filters: FilterDeps):
     Queries the SQLite scored-candidates store — no model re-run needed.
     Response time is under a second for typical result sets.
 
-    Returns `409` if the pipeline has not been run yet.
+    Returns `409` if the pipeline has not been run yet. Public: this is how
+    visitors read recommendations, so it needs no operator token.
     """
     logger.info(
         "POST /recommendations/filter — filters=%s",
         filters.model_dump(exclude_none=True) if filters else None,
     )
-    if not has_scored_results():
-        raise HTTPException(
-            status_code=409,
-            detail="No scored results available. Run POST /recommendations first.",
-        )
+    _require_scored_results()
     return get_recommendations_from_db(filters=filters)
 
 
@@ -576,7 +659,7 @@ def filter_cached_recommendations(filters: FilterDeps):
     tags=["Recommendations"],
     responses={
         200: {"description": "List of movie recommendations sorted by predicted score."},
-        404: {"description": "IMDB dataset files not found."},
+        409: {"description": "Nothing has been generated yet — no scored results."},
     },
 )
 def get_movie_recommendations(filters: FilterDeps):
@@ -585,23 +668,17 @@ def get_movie_recommendations(filters: FilterDeps):
     Includes `movie` and `tvMovie` title types. Animation films are **excluded**
     here and appear in `/recommendations/anime` instead.
 
-    Runs the full pipeline on first call; subsequent calls within the same
-    server session reuse the cached model and candidates.
+    Reads the scored results of the last pipeline run. Never starts a run:
+    answers `409` when nothing has been generated yet.
     """
     logger.info(
         "GET /recommendations/movies — filters=%s",
         filters.model_dump(exclude_none=True) if filters else None,
     )
-    try:
-        if has_scored_results():
-            movies = get_recommendations_from_db(filters=filters).movies
-        else:
-            movies = run_pipeline(filters=filters).movies
-        logger.info("GET /recommendations/movies — returning %d movies", len(movies))
-        return movies
-    except FileNotFoundError as e:
-        logger.error("GET /recommendations/movies — datasets not found: %s", e)
-        raise HTTPException(status_code=404, detail=str(e)) from e
+    _require_scored_results()
+    movies = get_recommendations_from_db(filters=filters).movies
+    logger.info("GET /recommendations/movies — returning %d movies", len(movies))
+    return movies
 
 
 @router.get(
@@ -611,7 +688,7 @@ def get_movie_recommendations(filters: FilterDeps):
     tags=["Recommendations"],
     responses={
         200: {"description": "List of series recommendations sorted by predicted score."},
-        404: {"description": "IMDB dataset files not found."},
+        409: {"description": "Nothing has been generated yet — no scored results."},
     },
 )
 def get_series_recommendations(filters: FilterDeps):
@@ -619,21 +696,17 @@ def get_series_recommendations(filters: FilterDeps):
 
     Includes `tvSeries` and `tvMiniSeries` title types. Animated series are
     **excluded** here and appear in `/recommendations/anime` instead.
+
+    Never starts a pipeline run: answers `409` when nothing has been generated yet.
     """
     logger.info(
         "GET /recommendations/series — filters=%s",
         filters.model_dump(exclude_none=True) if filters else None,
     )
-    try:
-        if has_scored_results():
-            series = get_recommendations_from_db(filters=filters).series
-        else:
-            series = run_pipeline(filters=filters).series
-        logger.info("GET /recommendations/series — returning %d series", len(series))
-        return series
-    except FileNotFoundError as e:
-        logger.error("GET /recommendations/series — datasets not found: %s", e)
-        raise HTTPException(status_code=404, detail=str(e)) from e
+    _require_scored_results()
+    series = get_recommendations_from_db(filters=filters).series
+    logger.info("GET /recommendations/series — returning %d series", len(series))
+    return series
 
 
 @router.get(
@@ -643,7 +716,7 @@ def get_series_recommendations(filters: FilterDeps):
     tags=["Recommendations"],
     responses={
         200: {"description": "List of anime recommendations sorted by predicted score."},
-        404: {"description": "IMDB dataset files not found."},
+        409: {"description": "Nothing has been generated yet — no scored results."},
     },
 )
 def get_anime_recommendations(filters: FilterDeps):
@@ -652,21 +725,17 @@ def get_anime_recommendations(filters: FilterDeps):
     Matches titles identified as anime via the Fribb/anime-lists whitelist,
     with a fallback to JP country/Japanese language + Animation genre for titles
     not yet in the whitelist.
+
+    Never starts a pipeline run: answers `409` when nothing has been generated yet.
     """
     logger.info(
         "GET /recommendations/anime — filters=%s",
         filters.model_dump(exclude_none=True) if filters else None,
     )
-    try:
-        if has_scored_results():
-            anime = get_recommendations_from_db(filters=filters).anime
-        else:
-            anime = run_pipeline(filters=filters).anime
-        logger.info("GET /recommendations/anime — returning %d titles", len(anime))
-        return anime
-    except FileNotFoundError as e:
-        logger.error("GET /recommendations/anime — datasets not found: %s", e)
-        raise HTTPException(status_code=404, detail=str(e)) from e
+    _require_scored_results()
+    anime = get_recommendations_from_db(filters=filters).anime
+    logger.info("GET /recommendations/anime — returning %d titles", len(anime))
+    return anime
 
 
 # ---------------------------------------------------------------------------
@@ -678,10 +747,12 @@ def get_anime_recommendations(filters: FilterDeps):
     "/upload-watchlist",
     summary="Upload IMDB ratings CSV",
     tags=["Setup"],
+    dependencies=_OPERATOR_ONLY,
     responses={
         200: {"description": "Watchlist uploaded and saved successfully."},
         400: {"description": "File is not a .csv file."},
         422: {"description": "File does not look like an IMDB ratings export."},
+        **_OPERATOR_RESPONSES,
     },
 )
 async def upload_watchlist(file: UploadFile = File(...)) -> dict:
@@ -726,9 +797,11 @@ async def upload_watchlist(file: UploadFile = File(...)) -> dict:
     response_model=DismissResponse,
     summary="Dismiss a recommendation",
     tags=["Dismiss"],
+    dependencies=_OPERATOR_ONLY,
     responses={
         200: {"description": "Title dismissed successfully."},
         409: {"description": "Title was already dismissed."},
+        **_OPERATOR_RESPONSES,
     },
 )
 def dismiss_recommendation(
@@ -761,9 +834,11 @@ def dismiss_recommendation(
     response_model=DismissResponse,
     summary="Restore a dismissed recommendation",
     tags=["Dismiss"],
+    dependencies=_OPERATOR_ONLY,
     responses={
         200: {"description": "Title restored successfully."},
         404: {"description": "Title was not in the dismissed list."},
+        **_OPERATOR_RESPONSES,
     },
 )
 def restore_recommendation(
@@ -803,9 +878,11 @@ def list_dismissed():
     response_model=WatchlistResponse,
     summary="Save a title to your personal watchlist",
     tags=["Watchlist"],
+    dependencies=_OPERATOR_ONLY,
     responses={
         200: {"description": "Title added to watchlist."},
         409: {"description": "Title was already on the watchlist."},
+        **_OPERATOR_RESPONSES,
     },
 )
 def watchlist_add(
@@ -857,9 +934,11 @@ def watchlist_add(
     response_model=WatchlistResponse,
     summary="Remove a title from your watchlist",
     tags=["Watchlist"],
+    dependencies=_OPERATOR_ONLY,
     responses={
         200: {"description": "Title removed from watchlist."},
         404: {"description": "Title was not on the watchlist."},
+        **_OPERATOR_RESPONSES,
     },
 )
 def watchlist_remove(
@@ -949,9 +1028,11 @@ def popular_keywords(
     response_model=FeedbackEntry,
     summary="Record per-title feedback for the recommender",
     tags=["Feedback"],
+    dependencies=_OPERATOR_ONLY,
     responses={
         200: {"description": "Feedback recorded."},
         400: {"description": "Unknown feedback kind."},
+        **_OPERATOR_RESPONSES,
     },
 )
 def post_feedback(
@@ -975,9 +1056,11 @@ def post_feedback(
     "/feedback/{imdb_id}",
     summary="Clear feedback for a title",
     tags=["Feedback"],
+    dependencies=_OPERATOR_ONLY,
     responses={
         200: {"description": "Feedback cleared."},
         404: {"description": "No feedback recorded for this title."},
+        **_OPERATOR_RESPONSES,
     },
 )
 def delete_feedback(
@@ -1026,8 +1109,9 @@ def list_feedback():
 def get_profile():
     """Aggregate the user's rated titles into the visualisations the /profile
     page renders. Falls back to an empty payload if no watchlist has been
-    ingested yet."""
-    from app.services.candidates import load_crew_for_rated_titles
+    ingested yet. The crew lookup (a ~1 GB dataset stream) is memoised and runs
+    once per ratings or dataset change, not once per request."""
+    from app.services.candidates import load_crew_for_rated_titles_cached
     from app.services.ingest import load_watchlist
     from app.services.pipeline import _state
     from app.services.profile import build_taste_profile
@@ -1049,7 +1133,7 @@ def get_profile():
     rated_composers: dict[str, list[str]] | None = None
     rated_cines: dict[str, list[str]] | None = None
     try:
-        rated_actors, rated_composers, rated_cines = load_crew_for_rated_titles(
+        rated_actors, rated_composers, rated_cines = load_crew_for_rated_titles_cached(
             [t.imdb_id for t in titles]
         )
     except Exception as e:  # noqa: BLE001

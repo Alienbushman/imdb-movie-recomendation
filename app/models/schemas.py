@@ -437,6 +437,13 @@ class PipelineStatus(BaseModel):
         default=None,
         description="ISO 8601 timestamp when the current/most-recent pipeline run began.",
     )
+    operator_enabled: bool = Field(
+        default=False,
+        description=(
+            "Whether operator actions are enabled on this deployment (an operator token "
+            "is configured). Says nothing about the token itself."
+        ),
+    )
 
 
 class DatasetDownloadResponse(BaseModel):

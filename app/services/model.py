@@ -33,6 +33,7 @@ from __future__ import annotations
 import logging
 import math
 import pickle
+import threading
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -340,7 +341,11 @@ def train_taste_model(
             by_source[r.source] = by_source.get(r.source, 0) + 1
         logger.info("Extra training rows merged: %s", by_source)
     else:
-        df_extra = pd.DataFrame(columns=df_rated.columns)
+        # An empty slice keeps the feature dtypes. pd.DataFrame(columns=...) is
+        # all-object, and under pandas 3 concatenating it turns every column of
+        # X_train into object, which LightGBM rejects ("pandas dtypes must be
+        # int, float or bool"): every retrain without dismissals or feedback.
+        df_extra = df_rated.iloc[0:0]
         extra_labels = np.array([], dtype=float)
         extra_weights = np.array([], dtype=float)
 
@@ -689,7 +694,7 @@ def cross_validate(
         X_all=df,
         y_all=y,
         w_all=w,
-        X_extra=pd.DataFrame(columns=df.columns),
+        X_extra=df.iloc[0:0],  # keeps the dtypes; see train_taste_model
         y_extra=np.array([]),
         w_extra=np.array([]),
         titles=titles,
@@ -734,15 +739,37 @@ def load_taste_model() -> tuple[Any, list[str], TasteProfile] | None:
     return data["model"], data["feature_names"], taste
 
 
+# load_model_bundle memo: ((path, mtime_ns, size), bundle) of the last load.
+_bundle_lock = threading.Lock()
+_bundle_memo: tuple[tuple[str, int, int], dict] | None = None
+
+
 def load_model_bundle() -> dict | None:
     """Return the full pickle dict (model, metrics, shap_explainer, ...).
 
     Used by recommend.py for SHAP-based explanations and by the eval CLI.
+
+    Memoised on the model file's (path, mtime, size): POST /recommendations/filter
+    calls this on every request, and it used to unpickle the model and its SHAP
+    explainer each time. A retrain rewrites the file, which moves its mtime and
+    reloads it. The returned dict is shared between callers: treat it as read-only.
     """
-    if not MODEL_PATH.exists():
+    global _bundle_memo
+    path = MODEL_PATH
+    try:
+        st = path.stat()
+    except FileNotFoundError:
+        with _bundle_lock:
+            _bundle_memo = None
         return None
-    with open(MODEL_PATH, "rb") as f:
-        return pickle.load(f)  # noqa: S301
+    key = (str(path), st.st_mtime_ns, st.st_size)
+    with _bundle_lock:
+        if _bundle_memo is not None and _bundle_memo[0] == key:
+            return _bundle_memo[1]
+        with open(path, "rb") as f:
+            bundle = pickle.load(f)  # noqa: S301
+        _bundle_memo = (key, bundle)
+        return bundle
 
 
 def predict_scores(

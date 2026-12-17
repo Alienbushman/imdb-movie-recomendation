@@ -41,17 +41,24 @@ def feedback_path(tmp_path):
         yield path
 
 
+TEST_OPERATOR_TOKEN = "test-operator-token-0123456789"  # >= 24 chars, or the gate stays shut
+
+
 @pytest.fixture()
-def api_client(tmp_path):
-    """Minimal FastAPI app wired to the real router, with isolated feedback store."""
+def api_client(tmp_path, monkeypatch):
+    """Minimal FastAPI app wired to the real router, with isolated feedback store.
+
+    POST and DELETE /feedback are operator-only, so the client sends the token.
+    """
     from app.api.routes import router
 
     test_app = FastAPI()
     test_app.include_router(router, prefix="/api/v1")
 
+    monkeypatch.setenv("IMDB_OPERATOR_TOKEN", TEST_OPERATOR_TOKEN)
     path = tmp_path / "feedback.json"
     with patch.object(fb_module, "FEEDBACK_PATH", path):
-        yield TestClient(test_app)
+        yield TestClient(test_app, headers={"X-Operator-Token": TEST_OPERATOR_TOKEN})
 
 
 # ---------------------------------------------------------------------------
