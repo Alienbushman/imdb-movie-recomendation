@@ -1,5 +1,7 @@
 import io
+import json
 import logging
+import os
 import time
 from collections import Counter
 from pathlib import Path
@@ -105,3 +107,82 @@ def load_watchlist(
 def get_seen_imdb_ids(titles: list[RatedTitle]) -> set[str]:
     """Extract the set of IMDB IDs the user has already rated."""
     return {t.imdb_id for t in titles}
+
+
+# The seen-ID ledger: every IMDB ID that has ever appeared in a ratings import,
+# kept in data/cache/seen_ids.json and only ever added to.
+#
+# It exists because a single import is not the whole history. IMDB's paginated
+# ratings page stops at 2250 entries while reporting the real total, so as new
+# ratings arrive the oldest drop out of every scrape. Before the ledger, a title
+# that fell out of that window was treated as never watched and could be
+# recommended back: on 2026-12-17 production was showing The Sixth Sense, Saving
+# Private Ryan and The Prestige, all rated in 2012-13.
+#
+# Exclusion only, by the owner's decision: the ledger decides what is never
+# recommended. It does not feed training or features, which use the import as
+# before.
+
+
+def _seen_ledger_path() -> Path:
+    return PROJECT_ROOT / get_settings().data.cache_dir / "seen_ids.json"
+
+
+def _read_ledger(path: Path) -> set[str] | None:
+    """The ledger's IDs, or None if it is absent or unreadable."""
+    if not path.exists():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        logger.warning("Seen-ID ledger at %s is unreadable", path)
+        return None
+    if not isinstance(data, list):
+        logger.warning("Seen-ID ledger at %s is not a list", path)
+        return None
+    return {str(i) for i in data if i}
+
+
+def load_seen_ledger() -> set[str]:
+    """Every IMDB ID ever imported as rated. Empty if there is no ledger yet."""
+    return _read_ledger(_seen_ledger_path()) or set()
+
+
+def merge_seen_ledger(current: set[str], seed: set[str] | None = None) -> set[str]:
+    """Add ``current`` to the ledger and return everything it now holds.
+
+    ``seed`` is used only when no readable ledger exists yet (the first run, or
+    a corrupt file): pass the IDs the previous run knew about, so a ledger that
+    starts today does not start from a window that has already moved.
+
+    The file is replaced atomically, so a crash mid-write leaves the old ledger
+    rather than half a list. A write failure is logged and the merged set still
+    returned: this run excludes correctly either way.
+    """
+    path = _seen_ledger_path()
+    known = _read_ledger(path)
+    if known is None:
+        known = set(seed or ())
+        rewrite = True
+    else:
+        rewrite = False
+
+    merged = known | current
+    if rewrite or merged != known:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(sorted(merged)), encoding="utf-8")
+            os.replace(tmp, path)
+        except OSError as e:
+            logger.warning("Could not write the seen-ID ledger at %s: %s", path, e)
+
+    dropped = known - current
+    if dropped:
+        logger.warning(
+            "%d previously rated titles are missing from this import (IMDB's "
+            "2250-entry pagination window, or an un-rating); still excluding them",
+            len(dropped),
+        )
+    logger.info("Seen IDs: %d in this import, %d in the ledger", len(current), len(merged))
+    return merged

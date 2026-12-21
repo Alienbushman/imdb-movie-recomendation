@@ -259,8 +259,12 @@ def find_similar(
         seed_rating = rated_match.imdb_rating
 
     # Build set of rated IDs for is_rated tagging
+    # The ledger as well as this process's titles, so a title rated before
+    # IMDB's 2250-entry window counts as rated here too.
+    from app.services.ingest import load_seen_ledger
+
     rated_titles_list = _state.get("titles") or []
-    rated_ids = {rt.imdb_id for rt in rated_titles_list}
+    rated_ids = {rt.imdb_id for rt in rated_titles_list} | load_seen_ledger()
 
     # Query all candidates
     rows = query_all_candidates_lightweight(filters)

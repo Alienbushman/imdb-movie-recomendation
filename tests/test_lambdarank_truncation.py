@@ -170,8 +170,13 @@ def test_regression_models_are_never_flagged(cfg, monkeypatch):
 
 def test_heavy_run_retrains_a_stale_model_instead_of_reusing_it(cfg, monkeypatch, tmp_path):
     """force=true / imdb_url runs must not rescore with a pre-fix model."""
+    from app.core.config import get_settings
     from app.services import pipeline
 
+    # The run reads the stored rated set and writes the seen-ID ledger under
+    # cache_dir; keep both out of the real data/cache, where test IDs would be
+    # excluded from recommendations for good.
+    monkeypatch.setattr(get_settings().data, "cache_dir", str(tmp_path / "cache"))
     _train(120)
     bundle = model_mod.load_model_bundle()
     del bundle["lambdarank_truncation_level"]

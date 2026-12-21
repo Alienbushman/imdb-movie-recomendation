@@ -371,6 +371,17 @@ def fetch_imdb_ratings_csv(imdb_url: str, timeout: float = 120.0) -> str:
                 )
 
                 if not page_info.get("hasNextPage"):
+                    if total_expected and len(all_rows) < total_expected:
+                        # IMDB's paginated view stops at 2250 while still
+                        # reporting the real total, so the oldest ratings are
+                        # missing. The seen-ID ledger keeps them excluded.
+                        logger.warning(
+                            "IMDB stopped paginating at %d of %d ratings; the oldest "
+                            "are missing from this import and are kept out of "
+                            "recommendations by the seen-ID ledger",
+                            len(all_rows),
+                            total_expected,
+                        )
                     break
                 if total_expected and len(all_rows) >= total_expected:
                     break

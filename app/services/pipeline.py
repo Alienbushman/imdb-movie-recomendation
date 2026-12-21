@@ -20,7 +20,12 @@ from app.services.candidates import (
     load_crew_for_rated_titles,
 )
 from app.services.dismissed import get_dismissed_ids
-from app.services.ingest import get_seen_imdb_ids, load_watchlist
+from app.services.ingest import (
+    get_seen_imdb_ids,
+    load_seen_ledger,
+    load_watchlist,
+    merge_seen_ledger,
+)
 from app.services.model import (
     load_model_bundle,
     load_taste_model,
@@ -215,6 +220,17 @@ def run_pipeline(
         _release_run_slot(error)
 
 
+def _previous_rated_ids() -> set[str]:
+    """IDs the last successful run stored as rated: the seed for a new ledger."""
+    from app.services.scored_store import load_rated_titles
+
+    try:
+        return {t.imdb_id for t in load_rated_titles()}
+    except Exception:  # noqa: BLE001 - a seed is a best effort, never a reason to fail
+        logger.warning("Could not read the stored rated titles to seed the seen-ID ledger")
+        return set()
+
+
 def _execute_pipeline(
     retrain: bool = False,
     filters: RecommendationFilters | None = None,
@@ -255,7 +271,10 @@ def _execute_pipeline(
         titles = load_watchlist(csv_content=csv_content)
     else:
         titles = load_watchlist()
-    seen_ids = get_seen_imdb_ids(titles)
+    # Exclusion uses the seen-ID ledger, not this import alone: IMDB's ratings
+    # page only ever lists the newest 2250, so the oldest ratings are missing
+    # from every scrape. Training below still uses `titles`, unchanged.
+    seen_ids = merge_seen_ledger(get_seen_imdb_ids(titles), seed=_previous_rated_ids())
 
     # Merge dismissed into exclusion set so candidates are skipped before scoring
     dismissed = get_dismissed_ids()
@@ -477,7 +496,12 @@ def get_recommendations_from_db(
         rated_titles = load_rated_titles()
         _state["titles"] = rated_titles  # cache so subsequent GET requests skip the DB read
 
-    seen_ids = _state["seen_ids"] if _state["seen_ids"] is not None else set()
+    # Read the ledger from disk instead of trusting _state alone: _state is
+    # empty after a restart, so this path used to exclude nothing but dismissed
+    # titles until the next run. The stored rated set covers a missing ledger.
+    seen_ids = (
+        load_seen_ledger() | {t.imdb_id for t in rated_titles} | (_state["seen_ids"] or set())
+    )
 
     if model is None:
         loaded = load_taste_model()
