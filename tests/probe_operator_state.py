@@ -19,8 +19,10 @@ every file in the copy, outside ``app/``, before and after each phase:
 2. Refused calls. With the token unset or shorter than 24 characters (403), set
    but not sent (401), and set but wrong (401), each of the ten gated writers
    leaves the files byte-identical and never reaches the pipeline or a download.
-3. The right token. The same ten calls change exactly the six user stores. The
-   scored results visitors read and the candidate cache stay as they were.
+3. The right token. The same ten calls change exactly the seven user stores:
+   the six the writers own, plus the seen-ID ledger, which an upload feeds
+   with the rated titles in its file. The scored results visitors read and the
+   candidate cache stay as they were.
 
 The pipeline stops at its first step (``load_watchlist`` is stubbed) and the
 dataset downloads are stubbed; both are counted. No network, datasets or model
@@ -59,6 +61,9 @@ USER_STORES = sorted(
         "dismissed_metadata.json",
         "watchlist_saved.json",
         "watchlist_saved_metadata.json",
+        # The seen-ID ledger: an authorised upload adds the file's rated titles
+        # (app/api/routes.py upload_watchlist). A refused call must not.
+        "cache/seen_ids.json",
     )
 )
 
@@ -325,7 +330,7 @@ def _probe(tmp: Path) -> int:
         dict(calls) == {"pipeline": 2, "pipeline work": 2, "download": 1},
         "right token: each run reaches the pipeline once and the download route downloads once",
     )
-    check(changed == USER_STORES, "right token: exactly the six user stores change")
+    check(changed == USER_STORES, "right token: exactly the seven user stores change")
     check(SCORED_DB in baseline and CANDIDATE_CACHE in baseline, "baseline holds the read path")
 
     if failures:

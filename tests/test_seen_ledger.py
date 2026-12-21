@@ -138,17 +138,27 @@ def test_the_run_excludes_ledger_ids_and_trains_on_the_import_alone(isolated, mo
     imported = [_rated("tt_new")]
     monkeypatch.setattr(pl, "load_watchlist", lambda **_k: imported)
     monkeypatch.setattr(pl, "get_dismissed_ids", lambda: {"tt_dismissed"})
+    monkeypatch.setattr(
+        "app.services.implicit_signals.build_implicit_training_rows", lambda taste: []
+    )
     seen = {}
 
-    def capture(excluded):
+    def candidates(excluded):
         seen["excluded"] = set(excluded)
+        return [], {}, {}, {}, {}
+
+    def train(titles, *_a, **_k):
+        seen["trained_on"] = [t.imdb_id for t in titles]
         raise _StopError
 
-    monkeypatch.setattr(pl, "load_candidates_from_datasets", capture)
+    monkeypatch.setattr(pl, "load_candidates_from_datasets", candidates)
+    monkeypatch.setattr(pl, "train_taste_model", train)
     with pytest.raises(_StopError):
-        pl._execute_pipeline(force=True)
+        pl._execute_pipeline(retrain=True)
 
     assert seen["excluded"] == {"tt_old", "tt_new", "tt_dismissed"}
+    # Exclusion only: the ledger's tt_old never reaches training.
+    assert seen["trained_on"] == ["tt_new"]
     assert _ledger(isolated) == ["tt_new", "tt_old"]
 
 
