@@ -73,20 +73,44 @@ def test_seed_is_used_only_when_no_ledger_exists(isolated):
     assert ingest.merge_seen_ledger({"tt_now"}, seed={"tt_other"}) == {"tt_now", "tt_before"}
 
 
-def test_an_unreadable_ledger_is_rebuilt_not_fatal(isolated):
+def test_a_damaged_ledger_is_salvaged_and_kept_aside_not_thrown_away(isolated):
+    """A hand edit with a trailing comma must not cost the pre-window history."""
     path = isolated / "cache" / "seen_ids.json"
     path.parent.mkdir(parents=True)
-    path.write_text("{not json", encoding="utf-8")
-    assert ingest.load_seen_ledger() == set()
-    assert ingest.merge_seen_ledger({"tt1"}, seed={"tt0"}) == {"tt0", "tt1"}
-    assert _ledger(isolated) == ["tt0", "tt1"]
+    path.write_text('["tt_old1", "tt_old2",]'.replace("tt_old", "tt100"), encoding="utf-8")
+
+    assert ingest.load_seen_ledger() == {"tt1001", "tt1002"}
+    merged = ingest.merge_seen_ledger({"tt2000"}, seed={"tt3000"})
+    assert merged == {"tt1001", "tt1002", "tt2000", "tt3000"}
+    assert _ledger(isolated) == ["tt1001", "tt1002", "tt2000", "tt3000"]
+    backups = [p for p in path.parent.iterdir() if ".damaged-" in p.name]
+    assert len(backups) == 1
+    assert backups[0].read_text(encoding="utf-8") == '["tt1001", "tt1002",]'
 
 
-def test_a_ledger_that_is_not_a_list_is_treated_as_unreadable(isolated):
+def test_a_ledger_that_is_not_a_list_is_salvaged(isolated):
     path = isolated / "cache" / "seen_ids.json"
     path.parent.mkdir(parents=True)
     path.write_text(json.dumps({"tt1": True}), encoding="utf-8")
+    assert ingest.load_seen_ledger() == {"tt1"}
+
+
+def test_a_ledger_that_cannot_be_read_is_left_untouched(isolated, monkeypatch):
+    path = isolated / "cache" / "seen_ids.json"
+    path.parent.mkdir(parents=True)
+    path.write_text('["tt1"]', encoding="utf-8")
+    real_read = type(path).read_text
+
+    def locked(self, *a, **k):
+        if self.name == "seen_ids.json":
+            raise PermissionError("locked")
+        return real_read(self, *a, **k)
+
+    monkeypatch.setattr(type(path), "read_text", locked)
     assert ingest.load_seen_ledger() == set()
+    assert ingest.merge_seen_ledger({"tt2"}, seed={"tt3"}) == {"tt2", "tt3"}
+    monkeypatch.undo()
+    assert path.read_text(encoding="utf-8") == '["tt1"]'
 
 
 def test_the_write_leaves_no_temp_file(isolated):
@@ -105,7 +129,7 @@ def test_a_failed_write_still_returns_the_merged_set(isolated, monkeypatch):
 # --- the run ---------------------------------------------------------------
 
 
-class _Stop(Exception):
+class _StopError(Exception):
     pass
 
 
@@ -118,10 +142,10 @@ def test_the_run_excludes_ledger_ids_and_trains_on_the_import_alone(isolated, mo
 
     def capture(excluded):
         seen["excluded"] = set(excluded)
-        raise _Stop
+        raise _StopError
 
     monkeypatch.setattr(pl, "load_candidates_from_datasets", capture)
-    with pytest.raises(_Stop):
+    with pytest.raises(_StopError):
         pl._execute_pipeline(force=True)
 
     assert seen["excluded"] == {"tt_old", "tt_new", "tt_dismissed"}
@@ -135,9 +159,9 @@ def test_a_first_run_seeds_the_ledger_from_the_stored_rated_set(isolated, monkey
     monkeypatch.setattr(pl, "load_watchlist", lambda **_k: [_rated("tt_new")])
     monkeypatch.setattr(pl, "get_dismissed_ids", set)
     monkeypatch.setattr(
-        pl, "load_candidates_from_datasets", lambda _e: (_ for _ in ()).throw(_Stop())
+        pl, "load_candidates_from_datasets", lambda _e: (_ for _ in ()).throw(_StopError())
     )
-    with pytest.raises(_Stop):
+    with pytest.raises(_StopError):
         pl._execute_pipeline(force=True)
     assert _ledger(isolated) == ["tt_new", "tt_stored"]
 
@@ -179,3 +203,109 @@ def test_the_read_path_works_with_no_ledger(read_path):
     pl.get_recommendations_from_db()
     for excluded in read_path:
         assert excluded == {"tt_stored", "tt_dismissed"}
+
+
+# --- the other places a rated title could surface --------------------------
+
+RATINGS_HEADER = (
+    "Const,Your Rating,Date Rated,Title,Original Title,URL,Title Type,IMDb Rating,"
+    "Runtime (mins),Year,Genres,Num Votes,Release Date,Directors\n"
+)
+
+
+def test_an_upload_adds_its_titles_to_the_ledger_without_a_run(isolated, monkeypatch):
+    """IMDB's own CSV export is the only source of pre-window ratings, and the
+    page follows an upload with a non-heavy Generate that never reaches the run.
+    """
+    from fastapi.testclient import TestClient
+
+    from app.main import app
+
+    token = "t" * 32
+    monkeypatch.setenv("IMDB_OPERATOR_TOKEN", token)
+    ingest.merge_seen_ledger({"tt0000009"})
+    body = (
+        "\ufeff" + RATINGS_HEADER + "tt0167404,10,2012-12-02,The Sixth Sense,x,u,movie,8.2,107,"
+        "1999,Drama,1,1999,D\ntt0120815,3,2012-12-03,Saving Private Ryan,x,u,movie,8.6,169,"
+        "1998,Drama,1,1998,D\nnot-an-id,5,,,,,,,,,,,,\n"
+    )
+    res = TestClient(app, headers={"X-Operator-Token": token}).post(
+        "/api/v1/upload-watchlist", files={"file": ("ratings.csv", body.encode(), "text/csv")}
+    )
+    assert res.status_code == 200, res.text
+    assert res.json()["rated_titles"] == 2
+    assert res.json()["newly_excluded"] == 2
+    assert ingest.load_seen_ledger() == {"tt0000009", "tt0167404", "tt0120815"}
+
+
+def _scored(n: int, genres=("Drama",)):
+    from app.models.schemas import CandidateTitle
+
+    return CandidateTitle(
+        imdb_id=f"tt{n:07d}",
+        title=f"Title {n}",
+        original_title=f"Title {n}",
+        title_type="movie",
+        imdb_rating=7.0,
+        year=2000,
+        genres=list(genres),
+        num_votes=1000,
+        directors=["nm0000001"],
+    )
+
+
+def test_person_browse_excludes_a_large_ledger(isolated, monkeypatch):
+    """The old exclusion was skipped entirely above 500 IDs; the ledger is ~2250+."""
+    from app.services import scored_store
+
+    scored_store.save_scored([(_scored(1), 9.0), (_scored(2), 8.0)])
+    conn = scored_store._connect()
+    try:
+        scored_store._ensure_schema(conn)
+        conn.executemany(
+            "INSERT INTO title_people (imdb_id, name_id, role) VALUES (?,?,?)",
+            [("tt0000001", "nm0000001", "director"), ("tt0000002", "nm0000001", "director")],
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    excluded = {f"tt9{n:06d}" for n in range(3000)} | {"tt0000001"}
+    total, rows = scored_store.query_titles_by_person(
+        name_id="nm0000001", limit=10, dismissed_ids=excluded
+    )
+    assert [r["imdb_id"] for r in rows] == ["tt0000002"]
+    assert total == 1
+
+
+def test_search_tags_a_ledger_title_as_rated(isolated, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from app.main import app
+    from app.services import scored_store
+
+    scored_store.save_scored([(_scored(1), 9.0), (_scored(2), 8.0)])
+    ingest.merge_seen_ledger({"tt0000001"})
+    res = TestClient(app).get("/api/v1/search", params={"q": "Title"})
+    assert res.status_code == 200, res.text
+    tags = {r["imdb_id"]: r["is_rated"] for r in res.json()}
+    assert tags == {"tt0000001": True, "tt0000002": False}
+
+
+def test_similar_counts_a_ledger_title_as_seen(isolated, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from app.main import app
+    from app.services import scored_store
+
+    monkeypatch.setattr(get_settings().similarity, "method", "jaccard")
+    scored_store.save_scored([(_scored(n), 9.0 - n / 10) for n in (1, 2, 3)])
+    ingest.merge_seen_ledger({"tt0000002"})
+    client = TestClient(app)
+    unseen = client.get("/api/v1/similar/tt0000001", params={"seen": "false"}).json()
+    assert [r["imdb_id"] for r in unseen["results"]] == ["tt0000003"]
+    everything = client.get("/api/v1/similar/tt0000001").json()["results"]
+    assert {r["imdb_id"]: r["is_rated"] for r in everything} == {
+        "tt0000002": True,
+        "tt0000003": False,
+    }

@@ -1,5 +1,6 @@
 import json
 import logging
+import re
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, File, HTTPException, Path, Query, Response, UploadFile
@@ -233,7 +234,11 @@ def titles_by_person(
     if person is None:
         raise HTTPException(status_code=404, detail=f"Person {name_id!r} not found.")
 
-    dismissed = get_dismissed_ids()
+    from app.services.ingest import load_seen_ledger
+
+    # Ledger IDs too: a scored table from before the ledger grew can still hold
+    # titles rated outside IMDB's 2250-entry window.
+    dismissed = get_dismissed_ids() | load_seen_ledger()
     total, rows = query_titles_by_person(
         name_id=name_id,
         limit=limit,
@@ -291,7 +296,10 @@ def search_titles_endpoint(
     Searches both the scored candidates database and the user's rated watchlist.
     Rated titles are marked with `is_rated=True` and sorted first.
     """
+    from app.services.ingest import load_seen_ledger
     from app.services.pipeline import _state
+
+    seen = load_seen_ledger()
 
     # 1. Search scored candidates DB
     db_hits = search_titles(q, limit)
@@ -302,7 +310,7 @@ def search_titles_endpoint(
             title=row["title"],
             year=row["year"],
             title_type=row["title_type"],
-            is_rated=bool(row["is_rated"]),
+            is_rated=bool(row["is_rated"]) or row["imdb_id"] in seen,
         )
 
     # 2. Search rated titles (if pipeline has been run)
@@ -758,8 +766,11 @@ def get_anime_recommendations(filters: FilterDeps):
 async def upload_watchlist(file: UploadFile = File(...)) -> dict:
     """Accept a manually exported IMDB ratings CSV and save it as the active watchlist.
 
-    The file is saved to `data/watchlist.csv`. No pipeline run is triggered —
-    click **Generate** after uploading to get fresh recommendations from the uploaded data.
+    The file is saved to `data/watchlist.csv`, and every title in it is added to
+    the seen-ID ledger at once, so those titles stop being recommended from the
+    next read: IMDB's own CSV export is the one source that lists ratings older
+    than the ratings page's 2250-entry window. No pipeline run is triggered —
+    run **Retrain** (or a forced run) to train on the uploaded data.
 
     Use this as a fallback when the URL-based fetch is unavailable (e.g. private ratings).
     """
@@ -778,13 +789,40 @@ async def upload_watchlist(file: UploadFile = File(...)) -> dict:
             ),
         )
 
+    import csv
+    import io
+
+    from app.services.ingest import load_seen_ledger, merge_seen_ledger
+    from app.services.pipeline import _previous_rated_ids
+
+    # Only the IDs: exclusion needs nothing else, and a full parse would turn a
+    # file the pipeline can partly use into a 422.
+    uploaded_ids = {
+        (row.get("Const") or "").strip()
+        for row in csv.DictReader(io.StringIO(text.lstrip("\ufeff")))
+    }
+    uploaded_ids = {i for i in uploaded_ids if re.fullmatch(r"tt\d+", i)}
+
     settings = get_settings()
     watchlist_path = PROJECT_ROOT / settings.data.watchlist_path
     watchlist_path.parent.mkdir(parents=True, exist_ok=True)
     watchlist_path.write_text(text, encoding="utf-8")
 
-    logger.info("POST /upload-watchlist — saved %s to %s", file.filename, watchlist_path)
-    return {"message": "Watchlist uploaded successfully.", "filename": file.filename}
+    before = load_seen_ledger()
+    after = merge_seen_ledger(uploaded_ids, seed=_previous_rated_ids())
+    logger.info(
+        "POST /upload-watchlist — saved %s to %s; seen-ID ledger %d -> %d",
+        file.filename,
+        watchlist_path,
+        len(before),
+        len(after),
+    )
+    return {
+        "message": "Watchlist uploaded successfully.",
+        "filename": file.filename,
+        "rated_titles": len(uploaded_ids),
+        "newly_excluded": len(after - before),
+    }
 
 
 # ---------------------------------------------------------------------------

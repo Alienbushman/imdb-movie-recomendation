@@ -769,10 +769,12 @@ def query_titles_by_person(
             sc_params.append(max_runtime)
             rt_where.append("(rt.runtime_mins IS NULL OR rt.runtime_mins <= ?)")
             rt_params.append(max_runtime)
-        if dismissed_ids and len(dismissed_ids) <= 500:
-            d_ph = ",".join("?" * len(dismissed_ids))
-            sc_where.append(f"sc.imdb_id NOT IN ({d_ph})")
-            sc_params.extend(sorted(dismissed_ids))
+        if dismissed_ids:
+            # One JSON parameter rather than one per ID: the exclusion set now
+            # includes the seen-ID ledger (thousands of IDs), and the old
+            # "<= 500 or not at all" cut-off silently excluded nothing past it.
+            sc_where.append("sc.imdb_id NOT IN (SELECT value FROM json_each(?))")
+            sc_params.append(json.dumps(sorted(dismissed_ids)))
             # Rated titles are in the user's watchlist — they are never dismissed
 
         sc_where_clause = " AND ".join(sc_where)

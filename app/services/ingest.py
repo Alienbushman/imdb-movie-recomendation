@@ -2,6 +2,8 @@ import io
 import json
 import logging
 import os
+import re
+import shutil
 import time
 from collections import Counter
 from pathlib import Path
@@ -128,44 +130,87 @@ def _seen_ledger_path() -> Path:
     return PROJECT_ROOT / get_settings().data.cache_dir / "seen_ids.json"
 
 
-def _read_ledger(path: Path) -> set[str] | None:
-    """The ledger's IDs, or None if it is absent or unreadable."""
+_IMDB_ID = re.compile(r"tt\d+")
+
+
+class _LedgerUnreadableError(Exception):
+    """The ledger exists but could not be read at all (a lock, a permission)."""
+
+
+def _read_ledger(path: Path) -> tuple[set[str] | None, bool]:
+    """Return ``(ids, damaged)``. ``ids`` is None only when there is no file.
+
+    A file that exists but is not a JSON list (a hand edit with a trailing
+    comma, a truncated write) is not treated as empty: every ``tt...`` ID in
+    its raw text is salvaged and ``damaged`` is True. Throwing it away would
+    keep only the latest 2250-entry import and lose exactly the history the
+    ledger exists to hold. Raises _LedgerUnreadableError when the file cannot be
+    read at all, so nobody rewrites what they could not see.
+    """
     if not path.exists():
-        return None
+        return None, False
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        logger.warning("Seen-ID ledger at %s is unreadable", path)
-        return None
-    if not isinstance(data, list):
-        logger.warning("Seen-ID ledger at %s is not a list", path)
-        return None
-    return {str(i) for i in data if i}
+        raw = path.read_text(encoding="utf-8", errors="replace")
+    except OSError as e:
+        raise _LedgerUnreadableError(str(e)) from e
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        data = None
+    if isinstance(data, list) and all(isinstance(i, str) for i in data):
+        return {i for i in data if i}, False
+    salvaged = set(_IMDB_ID.findall(raw))
+    logger.error(
+        "Seen-ID ledger at %s is not a JSON list of IDs; salvaged %d IDs from its text",
+        path,
+        len(salvaged),
+    )
+    return salvaged, True
 
 
 def load_seen_ledger() -> set[str]:
     """Every IMDB ID ever imported as rated. Empty if there is no ledger yet."""
-    return _read_ledger(_seen_ledger_path()) or set()
+    try:
+        ids, _damaged = _read_ledger(_seen_ledger_path())
+    except _LedgerUnreadableError as e:
+        logger.error("Could not read the seen-ID ledger: %s", e)
+        return set()
+    return ids or set()
 
 
 def merge_seen_ledger(current: set[str], seed: set[str] | None = None) -> set[str]:
     """Add ``current`` to the ledger and return everything it now holds.
 
-    ``seed`` is used only when no readable ledger exists yet (the first run, or
-    a corrupt file): pass the IDs the previous run knew about, so a ledger that
-    starts today does not start from a window that has already moved.
+    ``seed`` is added when the ledger is new or damaged: pass the IDs the
+    previous run knew about, so a ledger that starts today does not start from
+    a window that has already moved.
 
+    A damaged ledger is copied aside to ``seen_ids.json.damaged-<time>`` before
+    it is rewritten with the IDs salvaged from it. One that cannot be read at
+    all is left untouched, and this run excludes ``current`` and ``seed`` only.
     The file is replaced atomically, so a crash mid-write leaves the old ledger
     rather than half a list. A write failure is logged and the merged set still
-    returned: this run excludes correctly either way.
+    returned.
     """
     path = _seen_ledger_path()
-    known = _read_ledger(path)
-    if known is None:
-        known = set(seed or ())
-        rewrite = True
-    else:
-        rewrite = False
+    try:
+        known, damaged = _read_ledger(path)
+    except _LedgerUnreadableError as e:
+        logger.error("Could not read the seen-ID ledger, leaving it untouched: %s", e)
+        return set(current) | set(seed or ())
+
+    rewrite = known is None or damaged
+    if damaged:
+        stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+        backup = path.with_name(f"{path.name}.damaged-{stamp}")
+        try:
+            shutil.copy2(path, backup)
+            logger.error("Kept the damaged seen-ID ledger as %s", backup)
+        except OSError as e:
+            logger.error("Could not back up the damaged seen-ID ledger, leaving it: %s", e)
+            return (known or set()) | set(current) | set(seed or ())
+    if rewrite:
+        known = (known or set()) | set(seed or ())
 
     merged = known | current
     if rewrite or merged != known:
