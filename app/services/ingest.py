@@ -4,6 +4,7 @@ import logging
 import os
 import re
 import shutil
+import threading
 import time
 from collections import Counter
 from pathlib import Path
@@ -132,6 +133,22 @@ def _seen_ledger_path() -> Path:
 
 _IMDB_ID = re.compile(r"tt\d+")
 
+# One writer at a time: an upload (request thread) and a run (worker thread)
+# would otherwise each rewrite the file from their own read, and the second
+# replace would drop the first one's IDs.
+_LEDGER_LOCK = threading.Lock()
+
+
+def _decode(data: bytes) -> str:
+    """Text of the ledger, whichever encoding a hand edit saved it in.
+
+    Windows PowerShell 5.1 writes UTF-16 with a BOM by default, which read as
+    UTF-8 hides every ID behind NUL bytes.
+    """
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return data.decode("utf-16", errors="replace")
+    return data.decode("utf-8-sig", errors="replace")
+
 
 class _LedgerUnreadableError(Exception):
     """The ledger exists but could not be read at all (a lock, a permission)."""
@@ -150,7 +167,7 @@ def _read_ledger(path: Path) -> tuple[set[str] | None, bool]:
     if not path.exists():
         return None, False
     try:
-        raw = path.read_text(encoding="utf-8", errors="replace")
+        raw = _decode(path.read_bytes())
     except OSError as e:
         raise _LedgerUnreadableError(str(e)) from e
     try:
@@ -160,6 +177,10 @@ def _read_ledger(path: Path) -> tuple[set[str] | None, bool]:
     if isinstance(data, list) and all(isinstance(i, str) for i in data):
         return {i for i in data if i}, False
     salvaged = set(_IMDB_ID.findall(raw))
+    if not salvaged and raw.strip() not in ("", "[]"):
+        # Content we cannot make sense of at all: rewriting it would replace
+        # history we failed to read with the latest import.
+        raise _LedgerUnreadableError(f"no IMDB IDs could be read from {path}")
     logger.error(
         "Seen-ID ledger at %s is not a JSON list of IDs; salvaged %d IDs from its text",
         path,
@@ -192,12 +213,16 @@ def merge_seen_ledger(current: set[str], seed: set[str] | None = None) -> set[st
     rather than half a list. A write failure is logged and the merged set still
     returned.
     """
-    path = _seen_ledger_path()
+    with _LEDGER_LOCK:
+        return _merge_locked(_seen_ledger_path(), set(current), set(seed or ()))
+
+
+def _merge_locked(path: Path, current: set[str], seed: set[str]) -> set[str]:
     try:
         known, damaged = _read_ledger(path)
     except _LedgerUnreadableError as e:
         logger.error("Could not read the seen-ID ledger, leaving it untouched: %s", e)
-        return set(current) | set(seed or ())
+        return current | seed
 
     rewrite = known is None or damaged
     if damaged:
@@ -208,15 +233,15 @@ def merge_seen_ledger(current: set[str], seed: set[str] | None = None) -> set[st
             logger.error("Kept the damaged seen-ID ledger as %s", backup)
         except OSError as e:
             logger.error("Could not back up the damaged seen-ID ledger, leaving it: %s", e)
-            return (known or set()) | set(current) | set(seed or ())
+            return (known or set()) | current | seed
     if rewrite:
-        known = (known or set()) | set(seed or ())
+        known = (known or set()) | seed
 
     merged = known | current
     if rewrite or merged != known:
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = path.with_suffix(".json.tmp")
+            tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
             tmp.write_text(json.dumps(sorted(merged)), encoding="utf-8")
             os.replace(tmp, path)
         except OSError as e:

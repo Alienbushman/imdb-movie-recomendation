@@ -817,13 +817,10 @@ def query_titles_by_person(
     finally:
         conn.close()
 
-    large_dismissed = dismissed_ids if dismissed_ids and len(dismissed_ids) > 500 else set()
-    result = []
-    for row in rows:
-        if large_dismissed and row["imdb_id"] in large_dismissed:
-            continue
-        result.append(dict(row))
-    return total, result
+    # Exclusion is all in SQL now (json_each, scored branch only). The old
+    # post-filter here also dropped rated rows once the set passed 500, and the
+    # seen-ID ledger is exactly the rated IDs, so it emptied the rated half.
+    return total, [dict(row) for row in rows]
 
 
 def write_people(

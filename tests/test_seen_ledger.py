@@ -99,14 +99,14 @@ def test_a_ledger_that_cannot_be_read_is_left_untouched(isolated, monkeypatch):
     path = isolated / "cache" / "seen_ids.json"
     path.parent.mkdir(parents=True)
     path.write_text('["tt1"]', encoding="utf-8")
-    real_read = type(path).read_text
+    real_read = type(path).read_bytes
 
     def locked(self, *a, **k):
         if self.name == "seen_ids.json":
             raise PermissionError("locked")
         return real_read(self, *a, **k)
 
-    monkeypatch.setattr(type(path), "read_text", locked)
+    monkeypatch.setattr(type(path), "read_bytes", locked)
     assert ingest.load_seen_ledger() == set()
     assert ingest.merge_seen_ledger({"tt2"}, seed={"tt3"}) == {"tt2", "tt3"}
     monkeypatch.undo()
@@ -228,6 +228,9 @@ def test_an_upload_adds_its_titles_to_the_ledger_without_a_run(isolated, monkeyp
         "\ufeff" + RATINGS_HEADER + "tt0167404,10,2012-12-02,The Sixth Sense,x,u,movie,8.2,107,"
         "1999,Drama,1,1999,D\ntt0120815,3,2012-12-03,Saving Private Ryan,x,u,movie,8.6,169,"
         "1998,Drama,1,1998,D\nnot-an-id,5,,,,,,,,,,,,\n"
+        # A watchlist/list export row: same columns, no rating. Never rated, so
+        # it must not be excluded for good.
+        "tt1375666,,,Inception,x,u,movie,8.8,148,2010,Drama,1,2010,D\n"
     )
     res = TestClient(app, headers={"X-Operator-Token": token}).post(
         "/api/v1/upload-watchlist", files={"file": ("ratings.csv", body.encode(), "text/csv")}
@@ -309,3 +312,94 @@ def test_similar_counts_a_ledger_title_as_seen(isolated, monkeypatch):
         "tt0000002": True,
         "tt0000003": False,
     }
+
+
+def test_an_upload_to_a_new_ledger_seeds_it_from_the_stored_rated_set(isolated, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from app.main import app
+    from app.services import scored_store
+
+    token = "t" * 32
+    monkeypatch.setenv("IMDB_OPERATOR_TOKEN", token)
+    scored_store.write_rated_titles([_rated("tt0000005")])
+    body = RATINGS_HEADER + "tt0167404,10,2012-12-02,S,x,u,movie,8.2,107,1999,Drama,1,1999,D\n"
+    res = TestClient(app, headers={"X-Operator-Token": token}).post(
+        "/api/v1/upload-watchlist", files={"file": ("ratings.csv", body.encode(), "text/csv")}
+    )
+    assert res.status_code == 200, res.text
+    assert ingest.load_seen_ledger() == {"tt0000005", "tt0167404"}
+
+
+def test_person_page_keeps_rated_titles_and_drops_ledger_candidates(isolated):
+    """Through the route: the ledger is the rated IDs, thousands of them."""
+    from fastapi.testclient import TestClient
+
+    from app.main import app
+    from app.services import scored_store
+
+    rated = [_rated(f"tt8{n:06d}") for n in range(600)]
+    scored_store.write_rated_titles(rated)
+    # tt0000002 was rated before IMDB's window and is still in an old scored table.
+    scored_store.save_scored([(_scored(1), 9.0), (_scored(2), 8.0)])
+    linked = ["tt0000001", "tt0000002", "tt8000000", "tt8000001"]
+    conn = scored_store._connect()
+    try:
+        scored_store._ensure_schema(conn)
+        conn.execute("INSERT INTO people (name_id, name) VALUES ('nm0000001', 'A Director')")
+        conn.executemany(
+            "INSERT INTO title_people (imdb_id, name_id, role) VALUES (?, 'nm0000001', 'director')",
+            [(i,) for i in linked],
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    ingest.merge_seen_ledger({t.imdb_id for t in rated} | {"tt0000002"})
+
+    res = TestClient(app).get("/api/v1/people/nm0000001")
+    assert res.status_code == 200, res.text
+    body = res.json()
+    got = {r["imdb_id"]: r["is_rated"] for r in body["results"]}
+    assert got == {"tt0000001": False, "tt8000000": True, "tt8000001": True}
+    assert body["total"] == 3
+
+
+def test_a_utf16_ledger_is_read_not_lost(isolated):
+    """Windows PowerShell 5.1 saves redirected text as UTF-16 by default."""
+    path = isolated / "cache" / "seen_ids.json"
+    path.parent.mkdir(parents=True)
+    path.write_text('["tt0000001", "tt0000002"]', encoding="utf-16")
+    assert ingest.load_seen_ledger() == {"tt0000001", "tt0000002"}
+    assert ingest.merge_seen_ledger({"tt0000009"}) == {"tt0000001", "tt0000002", "tt0000009"}
+
+
+def test_a_ledger_with_no_readable_ids_is_left_untouched(isolated):
+    path = isolated / "cache" / "seen_ids.json"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"\x00\x01garbage\x02")
+    assert ingest.merge_seen_ledger({"tt2"}, seed={"tt3"}) == {"tt2", "tt3"}
+    assert path.read_bytes() == b"\x00\x01garbage\x02"
+
+
+def test_concurrent_merges_keep_every_id(isolated, monkeypatch):
+    """An upload and a run can merge at once; neither may drop the other's IDs."""
+    import threading
+    import time as _time
+
+    real_read = ingest._read_ledger
+
+    def slow_read(path):
+        result = real_read(path)
+        _time.sleep(0.01)  # widen the read-to-replace window
+        return result
+
+    monkeypatch.setattr(ingest, "_read_ledger", slow_read)
+    threads = [
+        threading.Thread(target=lambda n=n: ingest.merge_seen_ledger({f"tt{n:07d}"}))
+        for n in range(8)
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert ingest.load_seen_ledger() == {f"tt{n:07d}" for n in range(8)}

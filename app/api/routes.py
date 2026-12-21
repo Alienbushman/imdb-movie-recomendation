@@ -795,13 +795,17 @@ async def upload_watchlist(file: UploadFile = File(...)) -> dict:
     from app.services.ingest import load_seen_ledger, merge_seen_ledger
     from app.services.pipeline import _previous_rated_ids
 
-    # Only the IDs: exclusion needs nothing else, and a full parse would turn a
-    # file the pipeline can partly use into a 422.
-    uploaded_ids = {
-        (row.get("Const") or "").strip()
-        for row in csv.DictReader(io.StringIO(text.lstrip("\ufeff")))
-    }
-    uploaded_ids = {i for i in uploaded_ids if re.fullmatch(r"tt\d+", i)}
+    # Only the IDs of rows that carry a rating, which is what load_watchlist
+    # counts as rated: an IMDB watchlist or list export has the same columns
+    # with "Your Rating" blank, and the ledger never forgets what it is given.
+    # Reading just these two columns keeps a file the pipeline can partly use
+    # from turning into a 422.
+    uploaded_ids = set()
+    for row in csv.DictReader(io.StringIO(text.lstrip("\ufeff"))):
+        const = (row.get("Const") or "").strip()
+        rating = (row.get("Your Rating") or "").strip()
+        if re.fullmatch(r"tt\d+", const) and rating.isdigit() and 1 <= int(rating) <= 10:
+            uploaded_ids.add(const)
 
     settings = get_settings()
     watchlist_path = PROJECT_ROOT / settings.data.watchlist_path
