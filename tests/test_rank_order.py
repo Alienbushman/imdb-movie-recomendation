@@ -168,6 +168,7 @@ def lists(db, monkeypatch, tmp_path):
     monkeypatch.setattr("app.services.dismissed.get_dismissed_ids", lambda: set())
     monkeypatch.setattr(pl, "get_dismissed_ids", lambda: set())
     monkeypatch.setattr(pl, "load_taste_model", lambda: (object(), [], None))
+    monkeypatch.setattr(pl, "_state", dict(pl._state))  # which keeps that model
     scored = [(c, rec.candidate_to_features(c), 8.0) for c in TITLES]
     store.save_scored([(c, score) for c, _, score in scored])
 
