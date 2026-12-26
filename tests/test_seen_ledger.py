@@ -235,12 +235,12 @@ def test_an_upload_adds_its_titles_to_the_ledger_without_a_run(isolated, monkeyp
     monkeypatch.setenv("IMDB_OPERATOR_TOKEN", token)
     ingest.merge_seen_ledger({"tt0000009"})
     body = (
-        "\ufeff" + RATINGS_HEADER + "tt0167404,10,2012-12-02,The Sixth Sense,x,u,movie,8.2,107,"
-        "1999,Drama,1,1999,D\ntt0120815,3,2012-12-03,Saving Private Ryan,x,u,movie,8.6,169,"
-        "1998,Drama,1,1998,D\nnot-an-id,5,,,,,,,,,,,,\n"
+        "\ufeff" + RATINGS_HEADER + "tt0000011,8,2020-01-02,First Film,x,u,movie,7.1,100,"
+        "2001,Drama,1,2001,D\ntt0000012,6,2020-01-03,Second Film,x,u,movie,6.2,110,"
+        "2002,Drama,1,2002,D\nnot-an-id,5,,,,,,,,,,,,\n"
         # A watchlist/list export row: same columns, no rating. Never rated, so
         # it must not be excluded for good.
-        "tt1375666,,,Inception,x,u,movie,8.8,148,2010,Drama,1,2010,D\n"
+        "tt0000013,,,Third Film,x,u,movie,7.3,120,2003,Drama,1,2003,D\n"
     )
     res = TestClient(app, headers={"X-Operator-Token": token}).post(
         "/api/v1/upload-watchlist", files={"file": ("ratings.csv", body.encode(), "text/csv")}
@@ -248,7 +248,7 @@ def test_an_upload_adds_its_titles_to_the_ledger_without_a_run(isolated, monkeyp
     assert res.status_code == 200, res.text
     assert res.json()["rated_titles"] == 2
     assert res.json()["newly_excluded"] == 2
-    assert ingest.load_seen_ledger() == {"tt0000009", "tt0167404", "tt0120815"}
+    assert ingest.load_seen_ledger() == {"tt0000009", "tt0000011", "tt0000012"}
 
 
 def _scored(n: int, genres=("Drama",)):
@@ -333,12 +333,12 @@ def test_an_upload_to_a_new_ledger_seeds_it_from_the_stored_rated_set(isolated, 
     token = "t" * 32
     monkeypatch.setenv("IMDB_OPERATOR_TOKEN", token)
     scored_store.write_rated_titles([_rated("tt0000005")])
-    body = RATINGS_HEADER + "tt0167404,10,2012-12-02,S,x,u,movie,8.2,107,1999,Drama,1,1999,D\n"
+    body = RATINGS_HEADER + "tt0000011,8,2020-01-02,F,x,u,movie,7.1,100,2001,Drama,1,2001,D\n"
     res = TestClient(app, headers={"X-Operator-Token": token}).post(
         "/api/v1/upload-watchlist", files={"file": ("ratings.csv", body.encode(), "text/csv")}
     )
     assert res.status_code == 200, res.text
-    assert ingest.load_seen_ledger() == {"tt0000005", "tt0167404"}
+    assert ingest.load_seen_ledger() == {"tt0000005", "tt0000011"}
 
 
 def test_person_page_keeps_rated_titles_and_drops_ledger_candidates(isolated):

@@ -119,8 +119,7 @@ def get_seen_imdb_ids(titles: list[RatedTitle]) -> set[str]:
 # ratings page stops at 2250 entries while reporting the real total, so as new
 # ratings arrive the oldest drop out of every scrape. Before the ledger, a title
 # that fell out of that window was treated as never watched and could be
-# recommended back: on 2026-12-17 production was showing The Sixth Sense, Saving
-# Private Ryan and The Prestige, all rated in 2012-13.
+# recommended back, as production did on 2026-12-17 with films rated years before.
 #
 # Exclusion only, by the owner's decision: the ledger decides what is never
 # recommended. It does not feed training or features, which use the import as
