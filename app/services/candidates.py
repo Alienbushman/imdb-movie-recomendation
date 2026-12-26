@@ -13,6 +13,10 @@ IMDB dataset files (stored in ``data/datasets/``):
 - ``title.akas.tsv.gz``        — alternate titles/regions (used for language inference)
 - ``title.crew.tsv.gz``        — director and writer IDs per title
 
+IMDb uses quotation marks in these files as plain text, so every ``read_csv`` here
+needs ``quoting=csv.QUOTE_NONE``. With pandas' default, a title that opens a
+quotation mark and never closes it swallows all rows up to the next one.
+
 Cache invalidation: delete ``data/cache/imdb_candidates.json`` after any change
 that adds or renames fields on ``CandidateTitle``. ``invalidate_stale_cache()``
 (called at server startup) deletes the cache automatically when a known set of
@@ -26,6 +30,7 @@ Key functions:
 - ``invalidate_stale_cache`` — delete cache if schema is outdated
 """
 
+import csv
 import gc
 import json
 import logging
@@ -223,7 +228,8 @@ _ENGLISH_REGIONS: frozenset[str] = frozenset(
 # imdb_candidates.meta.json by _save_cache; invalidate_stale_cache() drops a
 # candidate cache recorded under any other version (or none), because cached
 # titles keep the language they were labelled with when the cache was built.
-_LANG_RULES_VERSION = 2
+# Version 3: same rules, but title.akas is read without quote handling.
+_LANG_RULES_VERSION = 3
 _CACHE_META_NAME = "imdb_candidates.meta.json"
 
 # Rows per chunk when streaming large TSV files. 500K rows keeps each chunk
@@ -516,6 +522,7 @@ def _load_crew_data(
         crew_path,
         sep="\t",
         na_values="\\N",
+        quoting=csv.QUOTE_NONE,
         dtype={"tconst": str, "directors": str, "writers": str},
         usecols=["tconst", "directors", "writers"],
     )
@@ -563,6 +570,7 @@ def _collect_principal_rows(principals_path: Path, title_ids: set[str]) -> pd.Da
         principals_path,
         sep="\t",
         na_values="\\N",
+        quoting=csv.QUOTE_NONE,
         dtype={"tconst": str, "nconst": str, "ordering": "Int16", "category": str},
         usecols=["tconst", "nconst", "ordering", "category"],
         chunksize=_CHUNK_SIZE,
@@ -609,6 +617,7 @@ def _load_name_lookup_for_nconsts(names_path: Path, nconsts: set[str]) -> dict[s
         names_path,
         sep="\t",
         na_values="\\N",
+        quoting=csv.QUOTE_NONE,
         dtype={"nconst": str, "primaryName": str},
         usecols=["nconst", "primaryName"],
         chunksize=_CHUNK_SIZE,
@@ -750,6 +759,7 @@ def _load_language_data(
         akas_path,
         sep="\t",
         na_values="\\N",
+        quoting=csv.QUOTE_NONE,
         dtype={
             "titleId": str,
             "region": str,
@@ -1112,6 +1122,7 @@ def load_candidates_from_datasets(
         basics_path,
         sep="\t",
         na_values="\\N",
+        quoting=csv.QUOTE_NONE,
         dtype={
             "tconst": str,
             "titleType": str,
@@ -1157,6 +1168,7 @@ def load_candidates_from_datasets(
         ratings_path,
         sep="\t",
         na_values="\\N",
+        quoting=csv.QUOTE_NONE,
         dtype={"tconst": str, "averageRating": float, "numVotes": int},
     )
 

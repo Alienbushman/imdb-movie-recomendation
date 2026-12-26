@@ -143,6 +143,23 @@ def test_kanji_and_kana_release_title_still_confirms_japanese(akas_file):
     assert lang[SAMURAI] == "Japanese"
 
 
+def test_an_unclosed_quotation_mark_does_not_swallow_the_next_titles(akas_file):
+    # IMDb uses quotation marks as plain text. With pandas' default quoting, a title
+    # that opens one and never closes it (tt10233364) read every following row up to
+    # the next quotation mark as part of itself, so Vinland Saga lost its language.
+    dish, vinland = "tt10233364", "tt10233448"
+    akas_file(
+        [
+            (dish, '"Rolling in the Deep Dish', "US", N, 0),
+            (vinland, "Vinland Saga", N, N, 1),
+            (vinland, "Vinland Saga", "JP", "ja", 0),
+            (LIFE, '"Vita" bella', "IT", N, 0),
+        ]
+    )
+    lang, _, _ = cand._load_language_data({dish, vinland, LIFE})
+    assert lang == {dish: "English", vinland: "Japanese", LIFE: "Italian"}
+
+
 def test_mostly_katakana():
     assert cand._mostly_katakana(LIFE_JP)
     assert not cand._mostly_katakana("\u4e03\u4eba\u306e\u4f8d")
@@ -183,12 +200,14 @@ def test_cache_saved_under_the_current_rules_is_kept(cache_dir):
     cand._save_cache([CACHE_ROW])
     meta = cache_dir / "imdb_candidates.meta.json"
     assert json.loads(meta.read_text()) == {"lang_rules": cand._LANG_RULES_VERSION}
-    assert cand._LANG_RULES_VERSION == 2
+    assert cand._LANG_RULES_VERSION == 3
     assert cand.invalidate_stale_cache() is False
     assert cand._cache_path().exists()
 
 
-@pytest.mark.parametrize("meta", ['{"lang_rules": 1}', '{"lang_rules": "2"}', "not json", "[]"])
+@pytest.mark.parametrize(
+    "meta", ['{"lang_rules": 1}', '{"lang_rules": 2}', '{"lang_rules": "3"}', "not json", "[]"]
+)
 def test_cache_with_another_or_unreadable_rules_version_is_deleted(cache_dir, meta):
     cand._save_cache([CACHE_ROW])
     meta_path = cache_dir / "imdb_candidates.meta.json"
