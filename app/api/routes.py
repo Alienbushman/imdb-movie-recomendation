@@ -1150,15 +1150,16 @@ def list_feedback():
 )
 def get_profile():
     """Aggregate the user's rated titles into the visualisations the /profile
-    page renders. Falls back to an empty payload if no watchlist has been
-    ingested yet. The crew lookup (a ~1 GB dataset stream) is memoised and runs
-    once per ratings or dataset change, not once per request."""
-    from app.services.candidates import load_crew_for_rated_titles_cached
+    page renders: what the last run stored, or the imported ratings before the
+    first one. Falls back to an empty payload if no watchlist has been ingested
+    yet. The cast and crew are stored too: reading them from IMDB's files takes
+    minutes, far longer than a visitor's request may last."""
     from app.services.ingest import load_watchlist
     from app.services.pipeline import _state
     from app.services.profile import build_taste_profile
+    from app.services.scored_store import load_crew, load_rated_titles
 
-    titles = _state.get("titles")
+    titles = _state.get("titles") or load_rated_titles()
     if not titles:
         try:
             titles = load_watchlist()
@@ -1171,20 +1172,11 @@ def get_profile():
 
         return _btp([])
 
-    rated_actors: dict[str, list[str]] | None = None
-    rated_composers: dict[str, list[str]] | None = None
-    rated_cines: dict[str, list[str]] | None = None
-    try:
-        rated_actors, rated_composers, rated_cines = load_crew_for_rated_titles_cached(
-            [t.imdb_id for t in titles]
-        )
-    except Exception as e:  # noqa: BLE001
-        logger.warning("Could not load crew for /profile: %s", e)
-
+    crew = load_crew([t.imdb_id for t in titles])
     return build_taste_profile(
         titles,
-        rated_actors=rated_actors,
-        rated_writers=None,  # writers already live on RatedTitle
-        rated_composers=rated_composers,
-        rated_cinematographers=rated_cines,
+        rated_actors=crew.get("actor"),
+        rated_writers=crew.get("writer"),
+        rated_composers=crew.get("composer"),
+        rated_cinematographers=crew.get("cinematographer"),
     )

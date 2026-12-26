@@ -9,10 +9,12 @@ The database also serves person-browse and title-search queries; it stores a
 ``persons`` table alongside the ``candidates`` table for efficient lookups.
 
 Key functions:
-- ``write_candidates`` — bulk-insert or replace all scored rows after a pipeline run
+- ``replacing_database`` — build a run's results in a new file and swap it in when complete
+- ``save_scored`` / ``write_rated_titles`` / ``write_people`` — what a pipeline run stores
 - ``query_candidates`` — paginated, filtered query for the recommendation endpoints
 - ``search_titles`` — full-text search for the /search endpoint
 - ``search_people`` / ``get_person`` / ``query_titles_by_person`` — person-browse support
+- ``load_crew`` — who worked on the given titles, for the taste profile
 - ``has_scored_results`` — fast check used by the startup fast-path
 """
 
@@ -20,8 +22,12 @@ import csv
 import gzip
 import json
 import logging
+import os
 import sqlite3
-from collections.abc import Iterable
+import time
+import uuid
+from collections.abc import Iterable, Iterator
+from contextlib import closing, contextmanager, suppress
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -50,10 +56,87 @@ def _db_path() -> Path:
     return cache_dir / "scored_candidates.db"
 
 
-def _connect() -> sqlite3.Connection:
-    conn = sqlite3.connect(str(_db_path()))
+def _connect(path: Path | None = None) -> sqlite3.Connection:
+    """Open the live database, or the new one a run is still building at ``path``."""
+    # Waits longer than the copying in _swap_in takes. SQLite's 5 s were just too short for it.
+    conn = sqlite3.connect(str(path or _db_path()), timeout=30)
     conn.row_factory = sqlite3.Row
+    if path is not None:
+        # Nobody reads this one yet and a failed run throws it away, so nothing has to be
+        # safe on disk before it is complete (_swap_in sees to that).
+        conn.execute("PRAGMA journal_mode=MEMORY")
+        conn.execute("PRAGMA synchronous=OFF")
+        conn.execute("PRAGMA cache_size=-262144")  # 256 MB
     return conn
+
+
+@contextmanager
+def replacing_database() -> Iterator[Path]:
+    """Yield the path of an empty database that replaces the live one when the block ends.
+
+    Saving a run takes a minute or more, and SQLite lets nobody read a database that is being
+    rewritten: visitors were told that nothing had been generated yet. This way they read the
+    previous results until the new ones are complete, and go on reading them if the run fails.
+    """
+    live = _db_path()
+    for leftover in live.parent.glob(f"{live.name}.*.tmp"):
+        # A run that was killed left it, unless another process is writing it right now.
+        with suppress(OSError):
+            if time.time() - leftover.stat().st_mtime > 3600:
+                leftover.unlink()
+    new = live.with_name(f"{live.name}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        yield new
+        _keep_title_names(live, new)
+        _swap_in(new, live)
+    finally:
+        with suppress(OSError):  # held open by a virus scanner, say: no reason to fail
+            new.unlink(missing_ok=True)
+
+
+def _keep_title_names(live: Path, new: Path) -> None:
+    """Carry over the names of titles that have left the catalogue (see title_lookup)."""
+    if not live.exists():
+        return
+    try:
+        with closing(_connect()) as old:
+            names = old.execute(
+                "SELECT imdb_id, title, year, title_type, genres FROM title_lookup"
+            ).fetchall()
+    except sqlite3.DatabaseError as e:
+        logger.warning("Could not carry over the stored title names: %s", e)
+        return
+    with closing(_connect(new)) as conn:
+        _ensure_schema(conn)
+        conn.executemany(
+            "INSERT OR IGNORE INTO title_lookup (imdb_id, title, year, title_type, genres) "
+            "VALUES (?,?,?,?,?)",
+            names,
+        )
+        conn.commit()
+
+
+def _swap_in(new: Path, live: Path) -> None:
+    """Put the finished database in place of the live one."""
+    with open(new, "rb+") as f:
+        os.fsync(f.fileno())
+    with closing(_connect()) as conn:
+        # Undoes what a killed process left half-written and keeps everyone else from writing:
+        # a journal lying next to the new file would be applied to it. Reading goes on, and on
+        # Linux whoever is in the middle of it finishes with the old file.
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            os.replace(new, live)
+            return
+        except OSError as e:
+            logger.info("Cannot replace the open database, copying into it instead: %s", e)
+        # Windows replaces no file that is open. Copying locks it, but only for the copy, and
+        # would wait forever for somebody who does not let go of it. This gives up.
+        conn.rollback()
+        conn.execute("BEGIN EXCLUSIVE")
+        conn.rollback()
+        with closing(_connect(new)) as source:
+            source.backup(conn)
 
 
 def _ensure_schema(conn: sqlite3.Connection) -> None:
@@ -136,7 +219,8 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
             runtime_mins INTEGER,
             genres       TEXT NOT NULL DEFAULT '[]',
             languages    TEXT NOT NULL DEFAULT '[]',
-            user_rating  REAL
+            user_rating  REAL,
+            directors    TEXT
         )
     """)
     # Additive migration for existing people databases missing count columns
@@ -156,6 +240,7 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
         ("genres", "TEXT NOT NULL DEFAULT '[]'"),
         ("languages", "TEXT NOT NULL DEFAULT '[]'"),
         ("user_rating", "REAL"),
+        ("directors", "TEXT"),
     ]:
         try:
             conn.execute(f"ALTER TABLE rated_titles ADD COLUMN {col} {ddl}")
@@ -206,14 +291,15 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
     conn.commit()
 
 
-def save_scored(scored: list[tuple[CandidateTitle, float]]) -> None:
+def save_scored(scored: list[tuple[CandidateTitle, float]], path: Path | None = None) -> None:
     """Persist all scored candidates to SQLite, replacing any prior results.
 
+    Writes to the live database, or to the one at ``path`` (see ``replacing_database``).
     The is_anime flag uses CandidateTitle.is_anime when present (after TICKET-004);
     otherwise falls back to 1 for any title with "Animation" in genres.
     """
     now = datetime.now(UTC).isoformat()
-    conn = _connect()
+    conn = _connect(path)
     try:
         _ensure_schema(conn)
         conn.execute("DELETE FROM scored_candidates")
@@ -264,7 +350,7 @@ def save_scored(scored: list[tuple[CandidateTitle, float]]) -> None:
             [(c.imdb_id, c.title, c.year, c.title_type, json.dumps(c.genres)) for c, _ in scored],
         )
         conn.commit()
-        logger.info("Saved %d scored candidates to %s", len(rows), _db_path())
+        logger.info("Saved %d scored candidates", len(rows))
     finally:
         conn.close()
 
@@ -377,22 +463,26 @@ def get_titles_from_lookup(imdb_ids: list[str]) -> dict[str, dict]:
         if missing:
             resolved = _resolve_from_basics(missing)
             if resolved:
-                conn.executemany(
-                    "INSERT OR IGNORE INTO title_lookup "
-                    "(imdb_id, title, year, title_type, genres) "
-                    "VALUES (?,?,?,?,?)",
-                    [
-                        (
-                            r["imdb_id"],
-                            r["title"],
-                            r["year"],
-                            r["title_type"],
-                            json.dumps(r["genres"]),
-                        )
-                        for r in resolved
-                    ],
-                )
-                conn.commit()
+                try:
+                    conn.executemany(
+                        "INSERT OR IGNORE INTO title_lookup "
+                        "(imdb_id, title, year, title_type, genres) "
+                        "VALUES (?,?,?,?,?)",
+                        [
+                            (
+                                r["imdb_id"],
+                                r["title"],
+                                r["year"],
+                                r["title_type"],
+                                json.dumps(r["genres"]),
+                            )
+                            for r in resolved
+                        ],
+                    )
+                    conn.commit()
+                except sqlite3.OperationalError as e:
+                    # Reading the file took a while, and a run has swapped the database since.
+                    logger.warning("Could not store the resolved title names: %s", e)
                 for r in resolved:
                     result[r["imdb_id"]] = r
                 logger.info(
@@ -861,13 +951,14 @@ def query_titles_by_person(
 def write_people(
     people: list[dict],
     title_people: list[dict],
+    path: Path | None = None,
 ) -> None:
-    """Persist person and title-person rows to the scored DB.
+    """Persist person and title-person rows to the live DB, or to the one at ``path``.
 
-    Replaces existing rows (INSERT OR REPLACE) so re-running the pipeline
-    produces a clean slate without requiring a manual DB delete.
+    Replaces rows with the same key (INSERT OR REPLACE) and leaves others alone:
+    the clean slate of a pipeline run comes from ``replacing_database``.
     """
-    conn = _connect()
+    conn = _connect(path)
     try:
         _ensure_schema(conn)
         conn.executemany(
@@ -901,22 +992,22 @@ def write_people(
         conn.close()
 
 
-def write_rated_titles(titles: list) -> None:
+def write_rated_titles(titles: list, path: Path | None = None) -> None:
     """Persist the user's rated titles to SQLite for durable title search.
 
     Clears and repopulates on every pipeline run so the table always reflects
     the current watchlist. Titles are searchable across server restarts without
-    requiring a full pipeline re-run.
+    requiring a full pipeline re-run. Writes to the live DB, or to the one at ``path``.
     """
-    conn = _connect()
+    conn = _connect(path)
     try:
         _ensure_schema(conn)
         conn.execute("DELETE FROM rated_titles")
         conn.executemany(
             "INSERT OR REPLACE INTO rated_titles "
             "(imdb_id, title, year, title_type, imdb_rating, num_votes, runtime_mins, "
-            "genres, languages, user_rating) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?)",
+            "genres, languages, user_rating, directors) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
             [
                 (
                     t.imdb_id,
@@ -929,6 +1020,7 @@ def write_rated_titles(titles: list) -> None:
                     json.dumps(t.genres),
                     json.dumps([t.language] if t.language else []),
                     float(t.user_rating),
+                    json.dumps(t.directors),
                 )
                 for t in titles
             ],
@@ -942,13 +1034,10 @@ def write_rated_titles(titles: list) -> None:
 
 
 def load_rated_titles() -> list:
-    """Load rated titles from SQLite for similarity computation.
+    """Load the rated titles as the last run stored them.
 
-    Used by ``get_recommendations_from_db`` after a server restart, when
-    ``_state["titles"]`` is None because the pipeline hasn't been run in this
-    process.  Only the fields required by ``_find_similar_rated`` are needed
-    (``user_rating``, ``genres``, ``imdb_id``, ``title``, ``title_type``,
-    ``year``); the remaining ``RatedTitle`` fields are filled with safe defaults.
+    For ``_state["titles"]`` after a server restart, for ``/profile``, and to seed
+    a new seen-ID ledger.  Fields nobody needs there are filled with safe defaults.
     """
     from app.models.schemas import RatedTitle
 
@@ -957,21 +1046,25 @@ def load_rated_titles() -> list:
         return []
     conn = _connect()
     try:
-        rows = conn.execute(
-            "SELECT imdb_id, title, year, title_type, imdb_rating, num_votes, "
-            "runtime_mins, genres, languages, user_rating FROM rated_titles"
-        ).fetchall()
-    except sqlite3.OperationalError:
+        rows = conn.execute("SELECT * FROM rated_titles").fetchall()
+    except sqlite3.DatabaseError:
         return []
     finally:
         conn.close()
 
+    # The directors as the ratings name them. An older version stored them for the directors' pages
+    # only, where a series has others too: until the next run, only those of films count.
+    known = [row for row in rows if "directors" in row.keys() and row["directors"]]
+    directors = {row["imdb_id"]: json.loads(row["directors"]) for row in known}
+    if not known:
+        films = [row["imdb_id"] for row in rows if "series" not in row["title_type"].lower()]
+        directors = load_crew(films).get("director", {})
     titles = []
     for row in rows:
-        genres = json.loads(row["genres"]) if row["genres"] else []
-        languages = json.loads(row["languages"]) if row["languages"] else []
-        language = languages[0] if languages else None
         try:
+            genres = json.loads(row["genres"]) if row["genres"] else []
+            languages = json.loads(row["languages"]) if row["languages"] else []
+            language = languages[0] if languages else None
             titles.append(
                 RatedTitle(
                     imdb_id=row["imdb_id"],
@@ -986,7 +1079,7 @@ def load_rated_titles() -> list:
                     genres=genres,
                     num_votes=int(row["num_votes"] or 0),
                     release_date="",
-                    directors=[],
+                    directors=directors.get(row["imdb_id"], []),
                     url="",
                     language=language,
                 )
@@ -995,6 +1088,32 @@ def load_rated_titles() -> list:
             continue
     logger.info("Loaded %d rated titles from DB for similarity computation", len(titles))
     return titles
+
+
+def load_crew(imdb_ids: list[str]) -> dict[str, dict[str, list[str]]]:
+    """Names per role and title, as the last run stored them: ``{role: {imdb_id: [name]}}``.
+
+    Everyone counts once per title and role. IMDb's own file has a row per character, so there
+    a voice actor can appear many times for one series.
+    """
+    if not _db_path().exists():
+        return {}
+    crew: dict[str, dict[str, list[str]]] = {}
+    try:
+        with closing(_connect()) as conn:
+            rows = conn.execute(
+                "SELECT tp.role, tp.imdb_id, p.name FROM title_people tp "
+                "JOIN people p ON p.name_id = tp.name_id "
+                "WHERE tp.imdb_id IN (SELECT value FROM json_each(?)) "
+                "ORDER BY tp.imdb_id, tp.rowid",
+                (json.dumps(imdb_ids),),
+            )
+            for role, imdb_id, name in rows:
+                crew.setdefault(role, {}).setdefault(imdb_id, []).append(name)
+    except sqlite3.DatabaseError as e:
+        logger.warning("Could not read the stored crew: %s", e)
+        return {}
+    return crew
 
 
 def search_people(query: str, limit: int = 20) -> list[dict]:

@@ -23,6 +23,7 @@ import numpy as np
 
 from app.core.config import PROJECT_ROOT
 from app.models.schemas import CandidateTitle
+from app.services import model as model_mod
 from app.services.features import candidate_to_features
 from app.services.model import load_model_bundle, predict_leaf_indices
 
@@ -46,6 +47,14 @@ def invalidate_leaf_cache() -> None:
             _CACHE_PATH.unlink(missing_ok=True)
         except OSError as e:
             logger.warning("Could not delete %s: %s", _CACHE_PATH, e)
+
+
+def index_is_older_than_model() -> bool:
+    """Whether the index on disk was made before the saved model. A missing one counts."""
+    try:
+        return _CACHE_PATH.stat().st_mtime < model_mod.MODEL_PATH.stat().st_mtime
+    except FileNotFoundError:
+        return True
 
 
 def _load_candidates_from_db() -> list[CandidateTitle]:
@@ -139,7 +148,7 @@ def _load_cache_from_disk() -> dict | None:
     try:
         npz = np.load(_CACHE_PATH, allow_pickle=True)
         return {"ids": npz["ids"], "leaves": npz["leaves"]}
-    except (OSError, ValueError, KeyError) as e:
+    except Exception as e:  # noqa: BLE001 - one cut short raises almost anything; it is rebuilt
         logger.warning("Could not read %s: %s", _CACHE_PATH, e)
         return None
 

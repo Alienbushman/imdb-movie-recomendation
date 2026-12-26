@@ -109,7 +109,8 @@ def _index_people_like_pipeline(
     scored_candidates: list[tuple[CandidateTitle, float]],
     rated_actors: dict[str, list[str]] | None = None,
 ) -> None:
-    """Mirror pipeline.py's people-writing loop for the isolated DB."""
+    """Store directors, actors and writers roughly as a run does, in the isolated DB.
+    test_replacing_database.py tests the real thing."""
     people_map: dict[str, dict] = {}
     title_people_rows: list[dict] = []
 

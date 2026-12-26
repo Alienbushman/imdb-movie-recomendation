@@ -356,13 +356,6 @@ def _execute_pipeline(
             rated_cinematographers,
             extra_training_rows=extra_rows,
         )
-        # T2.7: a fresh model invalidates the leaf-similarity cache.
-        try:
-            from app.services.leaf_similarity import invalidate_leaf_cache
-
-            invalidate_leaf_cache()
-        except Exception:  # noqa: BLE001
-            pass
         logger.info(
             "Step 3/4 completed in %.2fs — trained model (MAE=%.3f, %d features, %d extra rows)",
             time.perf_counter() - t0,
@@ -393,14 +386,17 @@ def _execute_pipeline(
         len(response.anime),
     )
 
-    # Persist all scored candidates to SQLite for subsequent GET requests
-    from app.services.scored_store import save_scored, write_people, write_rated_titles
+    from app.services.leaf_similarity import index_is_older_than_model, invalidate_leaf_cache
+    from app.services.scored_store import (
+        load_crew,
+        replacing_database,
+        save_scored,
+        write_people,
+        write_rated_titles,
+    )
 
+    # Rows of the people and title_people tables, for the person browse feature
     scored_candidates = [(c, s) for c, _, s in scored]
-    save_scored(scored_candidates)
-    write_rated_titles(titles)
-
-    # Populate people and title_people tables for the person browse feature
     people_map: dict[str, dict] = {}
     title_people_rows: list[dict] = []
     for candidate, _score in scored_candidates:
@@ -419,22 +415,23 @@ def _execute_pipeline(
                     {"imdb_id": candidate.imdb_id, "name_id": name_id, "role": role}
                 )
     # Index all crew roles from rated titles so person search finds actors/writers/etc.
-    # directors and writers come from the IMDB CSV (always available).
-    # actors/composers/cinematographers come from the dataset build (None on cache hits).
+    # What a run does not know about a title keeps the names stored before: a catalogue from the
+    # cache comes without writers, and a missing IMDB file leaves gaps. A series always keeps its
+    # directors: the ratings have named nobody for one so far, and may mean its creators if they do.
+    rated_crew = {
+        "director": {t.imdb_id: t.directors for t in titles},
+        "writer": rated_writers or {},
+        "actor": rated_actors or {},
+        "composer": rated_composers or {},
+        "cinematographer": rated_cinematographers or {},
+    }
+    stored_crew = load_crew([t.imdb_id for t in titles])
     for rated in titles:
-        rated_role_lists: list[tuple[str, list[str]]] = [
-            ("director", rated.directors),
-            ("writer", rated.writers),
-        ]
-        if rated_actors is not None:
-            rated_role_lists.append(("actor", rated_actors.get(rated.imdb_id, [])))
-        if rated_composers is not None:
-            rated_role_lists.append(("composer", rated_composers.get(rated.imdb_id, [])))
-        if rated_cinematographers is not None:
-            rated_role_lists.append(
-                ("cinematographer", rated_cinematographers.get(rated.imdb_id, []))
-            )
-        for role, names in rated_role_lists:
+        is_series = "series" in rated.title_type.lower()
+        for role, names_by_title in rated_crew.items():
+            names = names_by_title.get(rated.imdb_id) or []
+            if not names or (is_series and role == "director"):
+                names = names + stored_crew.get(role, {}).get(rated.imdb_id, [])
             for name in names:
                 name_id = name.lower()
                 if name_id not in people_map:
@@ -443,7 +440,12 @@ def _execute_pipeline(
                     {"imdb_id": rated.imdb_id, "name_id": name_id, "role": role}
                 )
 
-    write_people(list(people_map.values()), title_people_rows)
+    # Persist everything to SQLite for subsequent GET requests, which read the previous results
+    # until the new ones are complete
+    with replacing_database() as new_db:
+        save_scored(scored_candidates, new_db)
+        write_rated_titles(titles, new_db)
+        write_people(list(people_map.values()), title_people_rows, new_db)
 
     # Cache lightweight state only — large collections are in scored_candidates.db
     _state.update(
@@ -455,6 +457,12 @@ def _execute_pipeline(
         seen_ids=seen_ids,
         last_run=datetime.now(UTC).isoformat(),
     )
+    if loaded is None or index_is_older_than_model():
+        # T2.7: the index behind Find similar was made with another model, before this run or
+        # before one that trained and then failed. Not dropped until the new titles are in place,
+        # or a request in between would build it from the old ones, and last of all, because
+        # this waits for a request that is building one.
+        invalidate_leaf_cache()
 
     total = time.perf_counter() - pipeline_start
     logger.info("Pipeline finished in %.2fs", total)
@@ -494,7 +502,8 @@ def get_recommendations_from_db(
         from app.services.scored_store import load_rated_titles
 
         rated_titles = load_rated_titles()
-        _state["titles"] = rated_titles  # cache so subsequent GET requests skip the DB read
+        # Cache them so subsequent GET requests skip the DB read, unless a run just ended.
+        _state["titles"] = _state["titles"] or rated_titles
 
     # Read the ledger from disk instead of trusting _state alone: _state is
     # empty after a restart, so this path used to exclude nothing but dismissed

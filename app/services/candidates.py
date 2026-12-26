@@ -36,7 +36,6 @@ import json
 import logging
 import re
 import subprocess
-import threading
 import time
 from pathlib import Path
 
@@ -1017,13 +1016,6 @@ def load_crew_for_rated_titles(
     return actors_by_title, composers_by_title, cinematographers_by_title
 
 
-RatedCrew = tuple[RatedPersonData, RatedPersonData, RatedPersonData]
-
-# Memo for load_crew_for_rated_titles_cached: (key, result) of the latest load.
-_crew_memo_lock = threading.Lock()
-_crew_memo: tuple[tuple, RatedCrew] | None = None
-
-
 def _file_signature(path: Path) -> tuple[str, int, int] | None:
     """(path, mtime_ns, size) of a file, or None if it cannot be read."""
     try:
@@ -1031,40 +1023,6 @@ def _file_signature(path: Path) -> tuple[str, int, int] | None:
     except OSError:
         return None
     return str(path), st.st_mtime_ns, st.st_size
-
-
-def load_crew_for_rated_titles_cached(rated_ids: list[str]) -> RatedCrew:
-    """``load_crew_for_rated_titles`` memoised for GET /profile.
-
-    The uncached call streams title.principals (~760 MB gz) and name.basics
-    (~300 MB gz), which made every /profile request a ~1 GB read. The memo is
-    keyed on the set of rated IDs and the (path, mtime, size) of both files, so
-    the stream runs once per ratings or dataset change. Concurrent callers wait
-    for the load in progress instead of starting their own, and a failed load is
-    remembered too (as no crew data) so a bad file is not re-streamed per request.
-    The returned dicts are shared between callers: treat them as read-only.
-    """
-    global _crew_memo
-    if _datasets_downloading:
-        # Files being downloaded are still growing: reading one would stream a
-        # partial gzip, and its moving mtime would defeat the memo.
-        return None, None, None
-    settings = get_settings()
-    key = (
-        frozenset(rated_ids),
-        _file_signature(PROJECT_ROOT / settings.imdb_datasets.title_principals),
-        _file_signature(PROJECT_ROOT / settings.imdb_datasets.name_basics),
-    )
-    with _crew_memo_lock:
-        if _crew_memo is not None and _crew_memo[0] == key:
-            return _crew_memo[1]
-        try:
-            result = load_crew_for_rated_titles(list(rated_ids))
-        except Exception as e:  # noqa: BLE001
-            logger.warning("Could not load crew for rated titles: %s", e)
-            result = (None, None, None)
-        _crew_memo = (key, result)
-        return result
 
 
 def load_candidates_from_datasets(

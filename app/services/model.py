@@ -34,10 +34,13 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 import pickle
+import shutil
 import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -646,30 +649,27 @@ def train_taste_model(
             logger.warning("SHAP explainer not available — falling back to heuristic: %s", e)
 
     # ------- Persist --------------------------------------------------------
-    MODEL_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with open(MODEL_PATH, "wb") as f:
-        pickle.dump(
-            {
-                "model": model,
-                "feature_names": feature_names,
-                "taste_profile": taste.model_dump(),
-                "objective": cfg.objective,
-                "metrics": metrics,
-                "cv_metrics": cv_metrics,
-                "best_params": best_params,
-                "trained_at": datetime.utcnow().isoformat() + "Z",
-                "shap_explainer": shap_explainer,
-                "label_gain": _LABEL_GAIN if cfg.objective == "lambdarank" else None,
-                # Its presence marks a model trained after the truncation fix
-                # (see taste_model_predates_truncation_fix).
-                "lambdarank_truncation_level": (
-                    model.get_params().get("lambdarank_truncation_level")
-                    if cfg.objective == "lambdarank"
-                    else None
-                ),
-            },
-            f,
-        )
+    _save_model_bundle(
+        {
+            "model": model,
+            "feature_names": feature_names,
+            "taste_profile": taste.model_dump(),
+            "objective": cfg.objective,
+            "metrics": metrics,
+            "cv_metrics": cv_metrics,
+            "best_params": best_params,
+            "trained_at": datetime.utcnow().isoformat() + "Z",
+            "shap_explainer": shap_explainer,
+            "label_gain": _LABEL_GAIN if cfg.objective == "lambdarank" else None,
+            # Its presence marks a model trained after the truncation fix
+            # (see taste_model_predates_truncation_fix).
+            "lambdarank_truncation_level": (
+                model.get_params().get("lambdarank_truncation_level")
+                if cfg.objective == "lambdarank"
+                else None
+            ),
+        }
+    )
     logger.info(
         "Model saved to %s (%.1f KB) — total training time: %.2fs",
         MODEL_PATH,
@@ -863,6 +863,24 @@ def cross_validate(
 # ---------------------------------------------------------------------------
 # Persistence + prediction
 # ---------------------------------------------------------------------------
+
+
+def _save_model_bundle(bundle: dict) -> None:
+    """Replace the model file in one step: visitors' requests read it while a run is saving."""
+    MODEL_PATH.parent.mkdir(parents=True, exist_ok=True)
+    new = MODEL_PATH.with_name(f"{MODEL_PATH.name}.{os.getpid()}.tmp")
+    try:
+        with open(new, "wb") as f:
+            pickle.dump(bundle, f)
+            f.flush()
+            os.fsync(f.fileno())
+        try:
+            os.replace(new, MODEL_PATH)
+        except OSError:  # Windows replaces no file that is open
+            shutil.copyfile(new, MODEL_PATH)
+    finally:
+        with suppress(OSError):
+            new.unlink(missing_ok=True)
 
 
 def load_taste_model() -> tuple[Any, list[str], TasteProfile] | None:

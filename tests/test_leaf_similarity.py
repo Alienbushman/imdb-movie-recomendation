@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 
 from app.services.leaf_similarity import (
+    _load_cache_from_disk,
     find_similar_by_leaves,
     pairwise_similarity_by_id,
     similarity_by_leaves,
@@ -136,6 +137,14 @@ class TestFindSimilarByLeaves:
         with patch("app.services.leaf_similarity._get_cache", return_value=cache):
             result = find_similar_by_leaves("tt0000000", top_n=7)
         assert all(s >= 0.0 for _, s in result)
+
+
+@pytest.mark.parametrize("content", [b"", b"PK\x03\x04 and then the server was stopped"])
+def test_an_index_file_cut_short_counts_as_missing(tmp_path, content):
+    path = tmp_path / "leaf_indices.npz"
+    path.write_bytes(content)
+    with patch("app.services.leaf_similarity._CACHE_PATH", path):
+        assert _load_cache_from_disk() is None
 
 
 # ---------------------------------------------------------------------------

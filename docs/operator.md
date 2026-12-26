@@ -148,11 +148,13 @@ see the old scores, possibly with animated films and series that the old code le
    ```
 
    Then poll `GET /imdb/api/v1/status` until `pipeline_running` is false. `pipeline_error` must be
-   null. If the run failed, visitors keep the old lists.
+   null and `last_run` must be set. If the run failed, visitors keep the old lists. A restart of the
+   server, for example by another deployment, ends the run too. Then both are null: start it again.
 
-While any run saves its results, the database is locked and visitors read "No scored results
-available". Pick a quiet moment: that takes a minute or two on a Linux disk, and far longer when
-`data/` is a Windows folder mounted into Docker.
+Visitors read the old lists until the new ones are complete, also while a run saves its results: it
+writes them to a second file next to `scored_candidates.db` (about 300 MB, the name ends in `.tmp`)
+and then swaps the two. If a run is killed, its file stays until a forced or training run that
+starts an hour later or more. Delete it by hand only while no run is going on.
 
 ### Going back to the version before it
 

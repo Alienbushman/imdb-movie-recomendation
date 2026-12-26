@@ -110,7 +110,8 @@ still downloading.
 - **A language model's ratings come from a file, never from a call** — the app reads the optional `data/second_opinion.csv` and mixes it into the expected rating (`docs/second_opinion.md`). It is made from the whole rating history, so `eval.run_eval` must never read it.
 - **Anime and animation are different things** — the anime tab holds the titles on the anime list, and Japanese animation that the list misses (about one in eight). Other animation (Coco, Arcane) belongs with films and series, and until December 2026 appeared nowhere.
 
-- **SQLite scored store** — `data/cache/scored_candidates.db` persists LightGBM scores after every `POST /recommendations`. GET endpoints query SQLite instead of holding all candidates in memory — keeps post-pipeline RAM under ~500 MB. Delete to force a rescore on next POST.
+- **SQLite scored store** — `data/cache/scored_candidates.db` persists LightGBM scores after every `POST /recommendations`. GET endpoints query SQLite instead of holding all candidates in memory — keeps post-pipeline RAM under ~500 MB. `force=true` rescores everything. A run writes a new file and swaps it in when it is complete (`replacing_database`): rewriting the live one locks it, and every list answers 409 meanwhile.
+- **`/profile` shows what the last run stored** (`load_rated_titles`, `load_crew`) — reading the cast from `title.principals` and `name.basics` takes minutes, and a proxy gives up on a request after one. So new ratings appear there with the next run.
 - **Candidate JSON cache** — `data/cache/imdb_candidates.json` avoids reprocessing ~1GB of IMDB TSV files on every run. Delete it to force a rebuild (needed when `CandidateTitle` schema changes).
 - **Lightweight `_state`** — after a pipeline run, `_state` holds only the model, feature names, taste profile, and rated titles (~10 MB total). Large collections (`candidates`, `scored`) are not retained.
 - **Runtime filters** — scalar filters applied in SQL; genre filters applied in Python on the small result set.
@@ -238,7 +239,7 @@ A subtask is complete when **all** of the following are true:
 ## Gotchas
 
 - **Candidate cache invalidation** — Delete `data/cache/imdb_candidates.json` after any change that adds or renames fields on `CandidateTitle`. The cache is not self-invalidating; a stale cache will silently use old schema.
-- **Scored store invalidation** — Delete `data/cache/scored_candidates.db` after any change that affects scoring (feature changes, model retrain). It is rebuilt automatically on the next `POST /recommendations`.
+- **Scored store invalidation** — After any change that affects scoring, start a run with `retrain=true`, or with `force=true` if the model stays the same. Do not delete `data/cache/scored_candidates.db` where people visit: without it there are no lists, and no cast on `/profile`, until a run has finished.
 - **Title descriptions and privacy** — `app/data/title_traits.csv.gz` covers every title above a public popularity bar. A description of a rated title below that bar belongs in `data/title_traits_extra.csv.gz`, which is git-ignored: this repository is public and the file would show what was rated.
 - **LightGBM threads** — keep `n_jobs=1` in `_fit_estimator`. With about 2,000 rows more threads only wait for each other: 50 trees took 0.1 s on one thread and 19 s on 16 on a busy machine.
 - **Feature array ordering** — `feature_vector_to_array()` must produce columns in the exact same order for both training and inference. Any new field added to `FeatureVector` must appear in both `features_to_dataframe()` and `feature_vector_to_array()`, and the model must be retrained before predictions are valid.

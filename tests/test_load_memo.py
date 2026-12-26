@@ -1,26 +1,18 @@
-"""Memoised loads: the model bundle and the /profile crew lookup.
+"""Memoised load of the model bundle.
 
 load_model_bundle() used to unpickle the model and its SHAP explainer on every
-call (POST /recommendations/filter calls it per request); GET /profile used to
-stream title.principals and name.basics (about 1 GB of gzip) per request. Both
-now load once per change of the files (or of the rated IDs) they depend on.
+call (POST /recommendations/filter calls it per request). It now loads once per
+change of the file.
 """
 
 from __future__ import annotations
 
-import gzip
 import os
 import pickle
 
 import pytest
-from fastapi.testclient import TestClient
 
-import app.services.candidates as cand
 import app.services.model as model_mod
-import app.services.pipeline as pl
-import app.services.profile as prof_mod
-from app.core.config import get_settings
-from app.main import app
 
 
 def _bump_mtime(path, seconds: int = 2) -> None:
@@ -76,100 +68,42 @@ def test_rewrite_that_keeps_mtime_and_size_is_not_noticed(model_path):
     assert model_mod.load_model_bundle()["model"] == "v1"
 
 
+def test_requests_read_the_old_model_until_the_new_one_is_complete(model_path, monkeypatch):
+    _write_bundle(model_path, "v1")
+    seen = []
+    real_dump = pickle.dump
+
+    def slow_dump(bundle, f):
+        f.write(b"half of it")
+        f.flush()
+        seen.append(model_mod.load_model_bundle()["model"])
+        f.seek(0)
+        real_dump(bundle, f)
+
+    monkeypatch.setattr(model_mod.pickle, "dump", slow_dump)
+    model_mod._save_model_bundle({"model": "version 2"})
+    assert seen == ["v1"]
+    assert model_mod.load_model_bundle()["model"] == "version 2"
+    assert list(model_path.parent.iterdir()) == [model_path]
+
+
+def test_a_model_file_that_cannot_be_replaced_is_overwritten(model_path, monkeypatch):
+    """Windows refuses to replace a file that somebody is reading."""
+
+    def refuse(src, dst):
+        raise PermissionError(13, "The process cannot access the file")
+
+    monkeypatch.setattr(model_mod.os, "replace", refuse)
+    _write_bundle(model_path, "v1")
+    with open(model_path, "rb"):
+        model_mod._save_model_bundle({"model": "version 2"})
+    assert model_mod.load_model_bundle()["model"] == "version 2"
+    assert list(model_path.parent.iterdir()) == [model_path]
+
+
 def test_deleted_model_drops_the_memo(model_path):
     _write_bundle(model_path, "v1")
     assert model_mod.load_model_bundle() is not None
     model_path.unlink()
     assert model_mod.load_model_bundle() is None
     assert model_mod._bundle_memo is None
-
-
-# ---------------------------------------------------------------------------
-# The /profile crew lookup
-# ---------------------------------------------------------------------------
-
-
-@pytest.fixture()
-def crew_files(tmp_path, monkeypatch):
-    principals, names = tmp_path / "title.principals.tsv.gz", tmp_path / "name.basics.tsv.gz"
-    with gzip.open(principals, "wt", encoding="utf-8") as f:
-        f.write("tconst\tordering\tnconst\tcategory\tjob\tcharacters\n")
-        f.write("tt0000001\t1\tnm0000001\tactor\t\\N\t\\N\n")
-        f.write("tt0000002\t1\tnm0000002\tcomposer\t\\N\t\\N\n")
-    with gzip.open(names, "wt", encoding="utf-8") as f:
-        f.write("nconst\tprimaryName\nnm0000001\tActor One\nnm0000002\tComposer Two\n")
-    datasets = get_settings().imdb_datasets
-    monkeypatch.setattr(datasets, "title_principals", str(principals))
-    monkeypatch.setattr(datasets, "name_basics", str(names))
-    monkeypatch.setattr(cand, "_crew_memo", None)
-    return principals, names
-
-
-@pytest.fixture()
-def crew_loads(monkeypatch):
-    calls: list[list[str]] = []
-    real = cand.load_crew_for_rated_titles
-
-    def counting(rated_ids):
-        calls.append(sorted(rated_ids))
-        return real(rated_ids)
-
-    monkeypatch.setattr(cand, "load_crew_for_rated_titles", counting)
-    return calls
-
-
-def test_crew_is_loaded_once_per_ratings_or_dataset_change(crew_files, crew_loads):
-    principals, names = crew_files
-    first = cand.load_crew_for_rated_titles_cached(["tt0000001", "tt0000002"])
-    assert first[0] == {"tt0000001": ["Actor One"]}
-    assert cand.load_crew_for_rated_titles_cached(["tt0000002", "tt0000001"]) is first
-    assert len(crew_loads) == 1
-    cand.load_crew_for_rated_titles_cached(["tt0000001"])  # the ratings changed
-    assert len(crew_loads) == 2
-    _bump_mtime(names)  # a dataset refresh
-    cand.load_crew_for_rated_titles_cached(["tt0000001"])
-    assert len(crew_loads) == 3
-
-
-def test_a_failed_crew_load_is_not_retried_per_request(crew_files, monkeypatch):
-    calls = []
-
-    def broken(rated_ids):
-        calls.append(1)
-        raise OSError("truncated gzip")
-
-    monkeypatch.setattr(cand, "load_crew_for_rated_titles", broken)
-    for _ in range(3):
-        assert cand.load_crew_for_rated_titles_cached(["tt0000001"]) == (None, None, None)
-    assert len(calls) == 1
-    _bump_mtime(crew_files[0])  # a fixed file is picked up
-    cand.load_crew_for_rated_titles_cached(["tt0000001"])
-    assert len(calls) == 2
-
-
-def test_crew_is_not_read_while_datasets_download(crew_files, crew_loads, monkeypatch):
-    monkeypatch.setattr(cand, "_datasets_downloading", True)
-    assert cand.load_crew_for_rated_titles_cached(["tt0000001"]) == (None, None, None)
-    assert crew_loads == []
-    monkeypatch.setattr(cand, "_datasets_downloading", False)
-    assert cand.load_crew_for_rated_titles_cached(["tt0000001"])[0] == {"tt0000001": ["Actor One"]}
-
-
-def test_profile_get_streams_the_crew_once(tmp_path, monkeypatch, crew_files, crew_loads):
-    ratings = tmp_path / "watchlist.csv"
-    ratings.write_text(
-        "Const,Your Rating,Date Rated,Title,Original Title,URL,Title Type,IMDb Rating,"
-        "Runtime (mins),Year,Genres,Num Votes,Release Date,Directors\n"
-        "tt0000001,8,2020-01-01,T1,T1,u,movie,7.5,100,2000,Drama,1000,2000-01-01,D\n"
-    )
-    settings = get_settings()
-    monkeypatch.setattr(settings.data, "watchlist_path", str(ratings))
-    monkeypatch.setattr(settings.data, "cache_dir", str(tmp_path / "cache"))
-    monkeypatch.setitem(pl._state, "titles", None)
-    monkeypatch.setattr(prof_mod, "load_model_bundle", lambda: None)
-    client = TestClient(app)
-    for _ in range(3):
-        res = client.get("/api/v1/profile")
-        assert res.status_code == 200
-        assert res.json()["rated_count"] == 1
-    assert crew_loads == [["tt0000001"]]

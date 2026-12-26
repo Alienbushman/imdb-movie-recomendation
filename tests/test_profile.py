@@ -419,6 +419,7 @@ class TestProfileEndpoint:
         with (
             patch.object(prof_mod, "load_model_bundle", return_value=None),
             patch.object(ingest_mod, "load_watchlist", return_value=[]),
+            patch("app.services.scored_store.load_rated_titles", return_value=[]),
             patch.dict(pipeline_mod._state, {}, clear=True),
         ):
             res = self._make_client().get("/api/v1/profile")
@@ -433,11 +434,151 @@ class TestProfileEndpoint:
         with (
             patch.object(prof_mod, "load_model_bundle", return_value=None),
             patch.object(ingest_mod, "load_watchlist", return_value=[]),
+            patch("app.services.scored_store.load_rated_titles", return_value=[]),
             patch.dict(pipeline_mod._state, {}, clear=True),
         ):
             body = self._make_client().get("/api/v1/profile").json()
 
-        assert "rated_count" in body
+        assert body["rated_count"] == 0
         assert "top_genres" in body
         assert "rating_distribution" in body
         assert "health" in body
+
+
+class TestCastAndCrew:
+    """They come from the database of the last run. Reading them from IMDb's files took more than
+    five minutes after every restart, and visitors got an error after one."""
+
+    @pytest.fixture()
+    def get_profile(self, tmp_path, monkeypatch):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        import app.services.candidates as candidates
+        import app.services.pipeline as pipeline_mod
+        import app.services.profile as prof_mod
+        from app.api.routes import router
+        from app.core.config import get_settings
+
+        ratings = tmp_path / "watchlist.csv"
+        ratings.write_text(
+            "Const,Your Rating,Date Rated,Title,Original Title,URL,Title Type,IMDb Rating,"
+            "Runtime (mins),Year,Genres,Num Votes,Release Date,Directors\n"
+            "tt1,9,2020-01-01,T1,T1,u,TV Series,7.5,100,2000,Drama,1000,2000-01-01,\n"
+            "tt2,7,2020-01-02,T2,T2,u,Movie,7.5,100,2000,Drama,1000,2000-01-01,Dee\n"
+            "tt3,8,2020-01-03,T3,T3,u,Movie,7.5,100,2000,Drama,1000,2000-01-01,Dee\n"
+        )
+        data = get_settings().data
+        monkeypatch.setattr(data, "watchlist_path", str(ratings))
+        monkeypatch.setattr(data, "cache_dir", str(tmp_path / "cache"))
+        monkeypatch.setitem(pipeline_mod._state, "titles", None)
+        monkeypatch.setattr(prof_mod, "load_model_bundle", lambda: None)
+
+        def too_slow(*args):
+            raise AssertionError("a request must not read IMDb's files")
+
+        monkeypatch.setattr(candidates, "_collect_principal_rows", too_slow)
+        monkeypatch.setattr(candidates, "_load_name_lookup_for_nconsts", too_slow)
+        test_app = FastAPI()
+        test_app.include_router(router, prefix="/api/v1")
+
+        def get():
+            res = TestClient(test_app).get("/api/v1/profile")
+            assert res.status_code == 200
+            return res.json()
+
+        return get
+
+    def test_everyone_counts_once_per_title(self, get_profile):
+        from app.services.scored_store import write_people
+
+        credits = [
+            # The file has a row per character. Three of them in one series are one title.
+            *[("tt1", "actor", "Many Voices")] * 3,
+            ("tt1", "actor", "Ann"),
+            ("tt2", "actor", "Ann"),
+            ("tt1", "composer", "Cy"),
+            ("tt3", "composer", "Cy"),
+            ("tt2", "cinematographer", "Bo"),
+            ("tt3", "cinematographer", "Bo"),
+            ("tt1", "writer", "Wes"),
+            ("tt2", "writer", "Wes"),
+            ("tt_not_rated", "actor", "Ann"),
+        ]
+        write_people(
+            [{"name_id": n.lower(), "name": n} for _, _, n in credits],
+            [{"imdb_id": i, "name_id": n.lower(), "role": r} for i, r, n in credits],
+        )
+        body = get_profile()
+        assert body["top_actors"] == [{"name": "Ann", "mean_rating": 8.0, "count": 2}]
+        assert body["top_composers"] == [{"name": "Cy", "mean_rating": 8.5, "count": 2}]
+        assert body["top_cinematographers"] == [{"name": "Bo", "mean_rating": 7.5, "count": 2}]
+        assert body["top_writers"] == [{"name": "Wes", "mean_rating": 8.0, "count": 2}]
+        assert body["top_directors"] == [{"name": "Dee", "mean_rating": 7.5, "count": 2}]
+
+    def test_the_first_list_request_changes_nothing(self, get_profile, tmp_path, monkeypatch):
+        """After a restart it loads the rated titles from the database. Their directors were
+        missing then, and ratings imported since the last run disappeared."""
+        import app.services.pipeline as pipeline_mod
+        from app.services.ingest import load_watchlist
+        from app.services.scored_store import load_rated_titles, write_people, write_rated_titles
+
+        titles = load_watchlist()
+        write_rated_titles(titles)
+        write_people(
+            [{"name_id": "dee", "name": "Dee"}],
+            [{"imdb_id": t.imdb_id, "name_id": "dee", "role": "director"} for t in titles],
+        )
+        with open(tmp_path / "watchlist.csv", "a") as ratings:  # imported after the run
+            ratings.write("tt4,8,2020-01-04,T4,T4,u,Movie,7.5,100,2000,Drama,1,2000-01-01,Dee\n")
+        before = get_profile()
+        monkeypatch.setitem(pipeline_mod._state, "titles", load_rated_titles())
+        assert get_profile() == before
+        # The ratings name nobody for tt1, so its stored director does not count.
+        assert before["top_directors"] == [{"name": "Dee", "mean_rating": 7.5, "count": 2}]
+
+    @pytest.mark.parametrize(
+        "change",
+        [
+            "ALTER TABLE rated_titles DROP COLUMN directors",
+            "UPDATE rated_titles SET directors = NULL",  # the column has been added since
+            # The oldest one had four columns, too few for the page: it reads the ratings instead.
+            "CREATE TABLE few AS SELECT imdb_id, title, year, title_type FROM rated_titles;"
+            "DROP TABLE rated_titles; ALTER TABLE few RENAME TO rated_titles",
+        ],
+    )
+    def test_the_last_run_was_one_of_an_older_version(self, get_profile, tmp_path, change):
+        """It stored the directors for their own pages only, where a series has others too."""
+        import sqlite3
+        from contextlib import closing
+
+        from app.services.ingest import load_watchlist
+        from app.services.scored_store import write_people, write_rated_titles
+
+        titles = load_watchlist()
+        write_rated_titles(titles)
+        write_people(
+            [{"name_id": "dee", "name": "Dee"}],
+            [{"imdb_id": t.imdb_id, "name_id": "dee", "role": "director"} for t in titles],
+        )
+        with closing(sqlite3.connect(tmp_path / "cache" / "scored_candidates.db")) as conn:
+            conn.executescript(change)
+        body = get_profile()
+        assert body["rated_count"] == 3
+        assert body["top_directors"] == [{"name": "Dee", "mean_rating": 7.5, "count": 2}]
+
+    def test_the_page_works_before_the_first_run(self, get_profile):
+        body = get_profile()
+        assert body["rated_count"] == 3
+        assert body["top_actors"] == []
+        assert body["top_directors"][0]["count"] == 2
+
+    @pytest.mark.parametrize("content", [b"", b"no database at all" * 100])
+    def test_without_readable_people_the_rest_of_the_page_works(
+        self, get_profile, tmp_path, content
+    ):
+        (tmp_path / "cache").mkdir(exist_ok=True)
+        (tmp_path / "cache" / "scored_candidates.db").write_bytes(content)
+        body = get_profile()
+        assert body["top_actors"] == []
+        assert body["top_directors"][0]["count"] == 2
