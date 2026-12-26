@@ -53,7 +53,7 @@ export const useRecommendationsStore = defineStore('recommendations', () => {
       case 'title':
         return list.sort((a, b) => a.title.localeCompare(b.title))
       default: // 'score'
-        return list.sort((a, b) => b.predicted_score - a.predicted_score)
+        return list.sort((a, b) => (b.rank_score ?? b.predicted_score) - (a.rank_score ?? a.predicted_score))
     }
   })
 

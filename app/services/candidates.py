@@ -263,6 +263,34 @@ def _download_anime_list() -> None:
     logger.info("Downloaded anime list (%d bytes)", dest.stat().st_size)
 
 
+# The candidate cache keeps the marks that a broken list led to, so it has to go as well.
+_ANIME_LIST_REPAIR = (
+    "Delete it and data/cache/imdb_candidates.json, restart, then start a forced run."
+)
+
+_anime_ids_memo: tuple[tuple[str, int, int], set[str]] | None = None
+
+
+def anime_ids() -> set[str]:
+    """``_load_anime_ids`` read again only when the list file changes. Treat as read-only."""
+    global _anime_ids_memo
+    key = _file_signature(_dataset_dir() / "anime-list-mini.json")
+    if key is None:
+        return set()
+    if _anime_ids_memo is None or _anime_ids_memo[0] != key:
+        _anime_ids_memo = (key, _load_anime_ids())
+    return _anime_ids_memo[1]
+
+
+def _ids_in(field: object) -> list[str]:
+    """The IDs in one entry's ``imdb_id``: text, with commas between several, or a list.
+
+    The published file moved from text to lists in 2026, and a server can hold either.
+    """
+    texts = field if isinstance(field, list) else [field]
+    return [i.strip() for t in texts if isinstance(t, str) for i in t.split(",") if i.strip()]
+
+
 def _load_anime_ids() -> set[str]:
     """Return a set of IMDB tconst values for known anime titles."""
     path = _dataset_dir() / "anime-list-mini.json"
@@ -271,10 +299,25 @@ def _load_anime_ids() -> set[str]:
             "Anime list not found — is_anime will fall back to country/language heuristic"
         )
         return set()
-    with open(path) as f:
-        entries = json.load(f)
-    ids = {entry["imdb_id"] for entry in entries if entry.get("imdb_id")}
-    logger.info("Loaded %d anime IMDB IDs from whitelist", len(ids))
+    try:
+        with open(path) as f:
+            entries = json.load(f)
+    except (OSError, ValueError) as e:  # cut off by an interrupted download, say
+        logger.warning("Anime list %s cannot be read (%s). %s", path, e, _ANIME_LIST_REPAIR)
+        return set()
+    if not isinstance(entries, list):  # a saved error message, say
+        logger.warning("Anime list %s holds no list. %s", path, _ANIME_LIST_REPAIR)
+        return set()
+    ids = {i for e in entries if isinstance(e, dict) for i in _ids_in(e.get("imdb_id"))}
+    if ids:
+        logger.info("Loaded %d anime IMDB IDs from whitelist", len(ids))
+    else:
+        logger.warning(
+            "Anime list %s has %d entries but no IMDB ID that can be read. Has its format "
+            "changed? Without it, only Japanese animation counts as anime.",
+            path,
+            len(entries),
+        )
     return ids
 
 

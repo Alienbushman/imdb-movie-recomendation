@@ -666,15 +666,15 @@ def filter_cached_recommendations(filters: FilterDeps):
     summary="Get movie recommendations",
     tags=["Recommendations"],
     responses={
-        200: {"description": "List of movie recommendations sorted by predicted score."},
+        200: {"description": "List of movie recommendations, best first."},
         409: {"description": "Nothing has been generated yet — no scored results."},
     },
 )
 def get_movie_recommendations(filters: FilterDeps):
     """Return only the movie recommendations from the pipeline.
 
-    Includes `movie` and `tvMovie` title types. Animation films are **excluded**
-    here and appear in `/recommendations/anime` instead.
+    Includes `movie` and `tvMovie` title types. Anime films are **excluded** here
+    and appear in `/recommendations/anime` instead; other animation is included.
 
     Reads the scored results of the last pipeline run. Never starts a run:
     answers `409` when nothing has been generated yet.
@@ -695,15 +695,15 @@ def get_movie_recommendations(filters: FilterDeps):
     summary="Get series recommendations",
     tags=["Recommendations"],
     responses={
-        200: {"description": "List of series recommendations sorted by predicted score."},
+        200: {"description": "List of series recommendations, best first."},
         409: {"description": "Nothing has been generated yet — no scored results."},
     },
 )
 def get_series_recommendations(filters: FilterDeps):
     """Return only the series recommendations from the pipeline.
 
-    Includes `tvSeries` and `tvMiniSeries` title types. Animated series are
-    **excluded** here and appear in `/recommendations/anime` instead.
+    Includes `tvSeries` and `tvMiniSeries` title types. Anime is **excluded** here
+    and appears in `/recommendations/anime` instead; other animation is included.
 
     Never starts a pipeline run: answers `409` when nothing has been generated yet.
     """
@@ -723,7 +723,7 @@ def get_series_recommendations(filters: FilterDeps):
     summary="Get anime recommendations",
     tags=["Recommendations"],
     responses={
-        200: {"description": "List of anime recommendations sorted by predicted score."},
+        200: {"description": "List of anime recommendations, best first."},
         409: {"description": "Nothing has been generated yet — no scored results."},
     },
 )

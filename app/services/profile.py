@@ -136,6 +136,7 @@ def _health() -> TasteHealth:
         ndcg_at_k=float(ndcg) if ndcg is not None else None,
         map_at_k=float(map_v) if map_v is not None else None,
         spearman=float(metrics["spearman"]) if "spearman" in metrics else None,
+        imdb_spearman=(float(metrics["imdb_spearman"]) if "imdb_spearman" in metrics else None),
         feature_count=len(bundle.get("feature_names") or []) or None,
         best_params=bundle.get("best_params") or {},
     )

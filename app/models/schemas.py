@@ -47,6 +47,11 @@ class CandidateTitle(BaseModel):
         default=[],
         description="TMDB keyword tags, e.g. 'time travel'. Empty if TMDB unavailable.",
     )
+    # What the lists are ordered by, set when the catalogue is scored. Not a dataset
+    # fact, so it stays out of the candidate cache.
+    rank_score: float | None = Field(default=None, exclude=True)
+    # The language model's rating that went into the score, if any (docs/second_opinion.md).
+    second_opinion: float | None = Field(default=None, exclude=True)
 
 
 class TasteProfile(BaseModel):
@@ -288,6 +293,14 @@ class Recommendation(BaseModel):
         ge=1.0,
         le=10.0,
     )
+    rank_score: float | None = Field(
+        default=None,
+        description=(
+            "What the lists are ordered by: the expected rating (a second opinion counted "
+            "on the taste model's level), weighed by how likely you are to pick the title."
+        ),
+        examples=[8.4],
+    )
     imdb_rating: float | None = Field(
         description="Community average rating on IMDB (1–10).",
         examples=[8.8],
@@ -358,7 +371,7 @@ class RecommendationResponse(BaseModel):
 
     movies: list[Recommendation] = Field(
         default=[],
-        description="Ranked movie recommendations, sorted by predicted score descending.",
+        description="Movie recommendations, best first (see `rank_score`).",
     )
     series: list[Recommendation] = Field(
         default=[],
@@ -366,7 +379,7 @@ class RecommendationResponse(BaseModel):
     )
     anime: list[Recommendation] = Field(
         default=[],
-        description="Ranked anime recommendations (Japanese animation), sorted by predicted score.",
+        description="Anime recommendations (Japanese animation), best first.",
     )
     model_accuracy: float | None = Field(
         default=None,
@@ -736,6 +749,9 @@ class TasteHealth(BaseModel):
     ndcg_at_k: float | None = None
     map_at_k: float | None = None
     spearman: float | None = None
+    imdb_spearman: float | None = Field(
+        default=None, description="The same for the plain IMDb rating: the number to beat."
+    )
     feature_count: int | None = None
     best_params: dict = Field(default_factory=dict)
 

@@ -17,6 +17,7 @@ scoring; GET endpoints query the DB directly and do not call this module at serv
 
 import logging
 import time
+from statistics import median
 
 from app.core.config import get_settings
 from app.models.schemas import (
@@ -30,7 +31,16 @@ from app.models.schemas import (
     TasteProfile,
 )
 from app.services.features import candidate_to_features
-from app.services.model import explain_predictions, get_feature_importances, predict_scores
+from app.services.model import (
+    explain_predictions,
+    get_feature_importances,
+    gives_ratings,
+    predict_scores,
+)
+from app.services.plausibility import rank_scores
+from app.services.rating_model import is_description_column
+from app.services.second_opinion import blend_second_opinion, load_second_opinions
+from app.services.title_traits import describe_column
 
 logger = logging.getLogger(__name__)
 
@@ -77,6 +87,17 @@ _FEATURE_LABELS = {
     "runtime_mins": "runtime",
     "year": "release year",
 }
+
+_VOTE_COLUMNS = ("num_votes", "log_votes", "popularity_tier")
+
+
+def _votes_phrase(votes: int, rated_titles: list[RatedTitle]) -> str | None:
+    """Say which side a title is on. "Popularity" would not tell whether many votes helped."""
+    known = [t.num_votes for t in rated_titles if t.num_votes]
+    if not known:
+        return None
+    side = "fewer" if votes < median(known) else "more"
+    return f"{side} votes than most titles you rate"
 
 
 def _humanize_feature(name: str) -> str | None:
@@ -337,13 +358,21 @@ def _explain_prediction(
         for name, contrib in shap_contribs:
             if contrib <= 0:
                 continue
-            phrase = _humanize_feature(name)
+            if is_description_column(name):
+                phrase = describe_column(feature_vec.imdb_id, name)
+            elif name in _VOTE_COLUMNS:
+                phrase = _votes_phrase(feature_vec.num_votes, rated_titles)
+            else:
+                phrase = _humanize_feature(name)
             if phrase is None:
                 continue
             explanations.append(f"{phrase.capitalize()} (+{contrib:.2f})")
             if len(explanations) >= max(1, top_k - 2):
                 # Leave room for the personal "because you rated X" line.
                 break
+
+    if candidate.second_opinion is not None:
+        explanations.append(f"Second opinion from a language model: {candidate.second_opinion:.1f}")
 
     # Director match
     director_match = _find_director_match(candidate, rated_titles)
@@ -417,7 +446,7 @@ def _apply_mmr(
     from app.services.similar import compute_similarity_for_candidates
 
     items = [c for c, _, _ in scored]
-    scores = [s for _, _, s in scored]
+    scores = [s if c.rank_score is None else c.rank_score for c, _, s in scored]
     t0 = time.perf_counter()
     new_order = mmr_rerank(
         items,
@@ -442,8 +471,14 @@ def score_and_rank_candidates(
     feature_names: list[str],
     candidates: list[CandidateTitle],
     taste: TasteProfile | None = None,
+    rated_titles: list[RatedTitle] | None = None,
 ) -> list[tuple[CandidateTitle, FeatureVector, float]]:
-    """Score all candidates and return them sorted by predicted rating.
+    """Score all candidates and return them in recommendation order.
+
+    The order is ``CandidateTitle.rank_score``: the expected rating, with a second opinion
+    counted on the taste model's level (see ``second_opinion.py``), and with ``rated_titles``
+    weighed by how likely the user is to pick the title (see ``plausibility.py``). For a
+    lambdarank model, whose scores are not ratings, it is the score itself.
 
     T2.6: applies MMR diversity re-ranking to the top-N (configurable via
     ``settings.mmr``).
@@ -457,10 +492,21 @@ def score_and_rank_candidates(
     features = [candidate_to_features(c, taste) for c in candidates]
     logger.info("  Feature extraction completed in %.2fs", time.perf_counter() - t0)
 
-    scores = predict_scores(model, feature_names, features)
+    scores = ranks = predict_scores(model, feature_names, features)
+    opinions: dict[str, float] = {}
+    if gives_ratings(model):
+        opinions = load_second_opinions()
+        ids = [c.imdb_id for c in candidates]
+        ranks = blend_second_opinion(ids, scores, on_one_level=True)
+        scores = blend_second_opinion(ids, scores)
+        if rated_titles:
+            ranks = rank_scores(rated_titles, features, ranks)
+    for candidate, rank in zip(candidates, ranks):
+        candidate.rank_score = float(rank)
+        candidate.second_opinion = opinions.get(candidate.imdb_id)
 
     scored = list(zip(candidates, features, scores))
-    scored.sort(key=lambda x: x[2], reverse=True)
+    scored.sort(key=lambda x: x[0].rank_score, reverse=True)
     logger.info(
         "  Ranking complete — top score: %.2f (%s), bottom score: %.2f (%s)",
         scored[0][2],
@@ -583,6 +629,7 @@ def build_recommendations_from_scored(
             year=candidate.year,
             genres=candidate.genres,
             predicted_score=round(score, 2),
+            rank_score=candidate.rank_score,
             imdb_rating=candidate.imdb_rating,
             explanation=_explain_prediction(
                 fv,
@@ -602,9 +649,11 @@ def build_recommendations_from_scored(
             country_code=candidate.country_code,
         )
 
-        # Categorize: anime first (it overlaps with movies/series)
-        if candidate.is_anime and len(anime) < max_anime:
-            anime.append(rec)
+        # Categorize: anime first (it overlaps with movies/series). Anime that no longer
+        # fits its own list is dropped, not moved to the other two.
+        if candidate.is_anime:
+            if len(anime) < max_anime:
+                anime.append(rec)
         elif candidate.title_type in cat_cfg.get("movie", {}).title_types:
             if len(movies) < max_movies:
                 movies.append(rec)
@@ -650,7 +699,7 @@ def build_recommendations(
 
     Returns (response, scored, importances).
     """
-    scored = score_and_rank_candidates(model, feature_names, candidates, taste)
+    scored = score_and_rank_candidates(model, feature_names, candidates, taste, rated_titles)
     importances = get_feature_importances(model, feature_names)
     top_features = list(importances.items())[:5]
     logger.info("Top 5 feature importances: %s", [(n, f"{v:.3f}") for n, v in top_features])

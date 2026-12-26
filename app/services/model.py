@@ -2,22 +2,24 @@
 
 Major changes in this revision:
 
-- **T1.1** — Learning-to-rank by default. The objective is `lambdarank` and the
-  test metric is NDCG@k (plus MAP@k, MRR, Spearman). Falls back to the legacy
-  ``LGBMRegressor`` MAE path when ``model.objective='regression'`` in config.
-- **T1.3** — Temporal holdout. Train rows are the oldest rated titles by
-  ``date_rated``; test rows are the most recent ``test_size`` fraction.
+- **Objective** — ``rating`` (default) predicts the user's rating: the IMDb rating with
+  small corrections plus trees for the rest, see ``rating_model.py``. T1.1's
+  ``lambdarank`` and the older ``regression`` stay available through ``model.objective``.
+  Measured without leaks, both rank later ratings worse than the plain IMDb rating does.
+- **T1.3** — Temporal holdout. A check model is fitted on the oldest rated titles by
+  ``date_rated`` and tested on the most recent ``test_size`` fraction, next to the plain
+  IMDb rating. The model that is saved is then fitted on every rating.
 - **T1.4** — Recency decay. Each training row gets a sample weight
   ``exp(-days_since / half_life)`` so old ratings stop dominating once your
   taste shifts.
 - **T2.8 / T3.13** — Implicit-negative augmentation. ``extra_training_rows``
   accepts pre-built ``(FeatureVector, label, weight, source)`` rows from
   dismissals and frontend feedback so they participate in fitting.
-- **T2.9** — K-fold CV (expanding-window temporal or random). Used by the
-  Optuna objective when both are enabled; also available as a standalone
-  diagnostic via ``cross_validate``.
+- **T2.9** — K-fold CV (expanding-window temporal or random), a diagnostic. Also
+  available on its own via ``cross_validate``.
 - **T1.2** — Optuna TPE search over the LGB hyperparameter space when
-  ``model.optuna.enabled``. Best params get persisted next to the model.
+  ``model.optuna.enabled``, judged on the newest part of the training titles and not on
+  the held-out ones. Best params get persisted next to the model.
 - **T1.5** — SHAP TreeExplainer is built at training time and pickled with
   the model so per-recommendation explanations can be re-ranked by actual
   feature contribution (see ``recommend.py``).
@@ -35,7 +37,7 @@ import math
 import pickle
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -44,7 +46,7 @@ import lightgbm as lgb
 import numpy as np
 import pandas as pd
 
-from app.core.config import PROJECT_ROOT, get_settings
+from app.core.config import PROJECT_ROOT, ModelConfig, get_settings
 from app.models.schemas import FeatureVector, RatedTitle, TasteProfile
 from app.services.eval_metrics import (
     average_precision_at_k,
@@ -55,7 +57,14 @@ from app.services.eval_metrics import (
 from app.services.features import (
     build_taste_profile,
     features_to_dataframe,
+    held_out_to_features,
     rated_title_to_features,
+)
+from app.services.rating_model import (
+    RATING_COLUMN,
+    AnchoredRatingModel,
+    ImdbLine,
+    rests_on_own_ratings,
 )
 
 logger = logging.getLogger(__name__)
@@ -133,10 +142,19 @@ def _temporal_split_indices(
 
 
 def _random_split_indices(n: int, test_size: float, seed: int) -> tuple[list[int], list[int]]:
+    if n < 2:  # as in the temporal split, the only title sits on both sides
+        return [0], [0]
     rng = np.random.default_rng(seed)
     perm = rng.permutation(n)
     n_test = max(1, int(round(n * test_size)))
     return perm[:-n_test].tolist(), perm[-n_test:].tolist()
+
+
+def _split_indices(titles: Sequence[RatedTitle], cfg: ModelConfig) -> tuple[list[int], list[int]]:
+    """(train_idx, test_idx) as configured under ``model.split``."""
+    if cfg.split.mode == "temporal":
+        return _temporal_split_indices(titles, cfg.test_size)
+    return _random_split_indices(len(titles), cfg.test_size, cfg.random_state)
 
 
 def _expanding_window_folds(n: int, n_folds: int) -> list[tuple[list[int], list[int]]]:
@@ -160,6 +178,23 @@ def _expanding_window_folds(n: int, n_folds: int) -> list[tuple[list[int], list[
 # ---------------------------------------------------------------------------
 
 
+def _parse_date(d: str | None) -> datetime | None:
+    if not d:
+        return None
+    for fmt in ("%Y-%m-%d", "%Y/%m/%d", "%d %b %Y", "%Y"):
+        try:
+            return datetime.strptime(d, fmt)
+        except ValueError:
+            continue
+    return None
+
+
+def _rated_in(titles: Sequence[RatedTitle]) -> np.ndarray:
+    """The year each title was rated in, NaN if unknown."""
+    dates = [_parse_date(t.date_rated) for t in titles]
+    return np.array([d.year if d else np.nan for d in dates], dtype=float)
+
+
 def _compute_recency_weights(
     titles: Sequence[RatedTitle],
     half_life_days: int,
@@ -167,18 +202,7 @@ def _compute_recency_weights(
     fallback_weight: float,
 ) -> np.ndarray:
     """exp(-days_since_rated / half_life) clamped to [min_weight, 1.0]."""
-
-    def _parse(d: str | None) -> datetime | None:
-        if not d:
-            return None
-        for fmt in ("%Y-%m-%d", "%Y/%m/%d", "%d %b %Y", "%Y"):
-            try:
-                return datetime.strptime(d, fmt)
-            except ValueError:
-                continue
-        return None
-
-    dates = [_parse(t.date_rated) for t in titles]
+    dates = [_parse_date(t.date_rated) for t in titles]
     valid = [d for d in dates if d is not None]
     if not valid:
         return np.full(len(titles), fallback_weight, dtype=float)
@@ -194,20 +218,107 @@ def _compute_recency_weights(
     return weights
 
 
+def _rating_weights(titles: Sequence[RatedTitle], cfg: ModelConfig) -> np.ndarray:
+    """What each rating counts for in a fit on these titles: 1, or less with age (T1.4)."""
+    if not cfg.decay.enabled:
+        return np.ones(len(titles), dtype=float)
+    return _compute_recency_weights(
+        titles, cfg.decay.half_life_days, cfg.decay.min_weight, cfg.decay.fallback_weight
+    )
+
+
 # ---------------------------------------------------------------------------
 # Core fit primitive
 # ---------------------------------------------------------------------------
+
+
+def lgb_params(cfg: ModelConfig) -> dict[str, Any]:
+    """The configured LightGBM hyperparameters, as ``_fit_estimator`` takes them."""
+    return {
+        "n_estimators": cfg.n_estimators,
+        "learning_rate": cfg.learning_rate,
+        "max_depth": cfg.max_depth,
+        "num_leaves": cfg.num_leaves,
+        "min_child_samples": cfg.min_child_samples,
+        "reg_alpha": cfg.reg_alpha,
+        "reg_lambda": cfg.reg_lambda,
+        "feature_fraction": cfg.feature_fraction,
+        "bagging_fraction": cfg.bagging_fraction,
+        "bagging_freq": cfg.bagging_freq,
+        "random_state": cfg.random_state,
+        "lambdarank_truncation_level": cfg.lambdarank_truncation_level,
+    }
+
+
+def fit_titles(titles: list[RatedTitle]) -> tuple[Any, list[str], TasteProfile]:
+    """Fit the configured model on these titles alone and save nothing, for the evaluation."""
+    cfg = get_settings().model
+    taste = build_taste_profile(titles)
+    table = features_to_dataframe([rated_title_to_features(t, taste) for t in titles])
+    names = _model_columns(table, cfg.objective)
+    labels = np.array([float(t.user_rating) for t in titles])
+    model = _fit_estimator(
+        table[names],
+        labels,
+        _rating_weights(titles, cfg),
+        _rated_in(titles),
+        objective=cfg.objective,
+        params=lgb_params(cfg),
+    )
+    return model, names, taste
+
+
+def _features_knowing(
+    titles: list[RatedTitle], index: list[int], genre_pairs: list[str], *people: Any
+) -> pd.DataFrame:
+    """Every title's features as they look when only the titles in ``index`` have been rated.
+
+    Whatever is held out must not leave a trace. With the profile of all titles, a held-out
+    film sat inside its own director's average and the held-out check read 0.58 where the
+    honest figure was about 0.4. (Which genre pairs exist gives no rating away.)
+    """
+    known = set(index)
+    profile = build_taste_profile([titles[i] for i in index], *people).model_copy(
+        update={"genre_pairs": genre_pairs}
+    )
+    return features_to_dataframe(
+        [
+            (rated_title_to_features if i in known else held_out_to_features)(title, profile)
+            for i, title in enumerate(titles)
+        ]
+    )
+
+
+def _model_columns(table: pd.DataFrame, objective: str) -> list[str]:
+    """The columns a model with this objective may learn from.
+
+    ``rating`` drops what is computed from the user's own ratings (each rated title sits
+    inside its own director's average, so those columns hand the model the answer in
+    training and mislead it afterwards) and what never varies among the rated titles.
+    """
+    if objective != "rating":
+        return list(table.columns)
+    varies = table.nunique(dropna=False) > 1
+    return [
+        c
+        for c in table.columns
+        if c == RATING_COLUMN or (varies[c] and not rests_on_own_ratings(c))
+    ]
 
 
 def _fit_estimator(
     X_train: pd.DataFrame,
     y_train: np.ndarray,
     weights_train: np.ndarray,
+    rated_in: np.ndarray | None = None,
     *,
     objective: str,
     params: dict[str, Any],
 ) -> Any:
-    """Build and fit the LGB estimator. Single-group setup for ranking."""
+    """Build and fit the estimator. Single-group setup for ranking.
+
+    ``rated_in`` (see ``_rated_in``) matters to the ``rating`` objective alone.
+    """
     common = dict(
         n_estimators=params["n_estimators"],
         learning_rate=params["learning_rate"],
@@ -218,12 +329,18 @@ def _fit_estimator(
         reg_lambda=params["reg_lambda"],
         feature_fraction=params["feature_fraction"],
         bagging_fraction=params["bagging_fraction"],
-        bagging_freq=params["bagging_freq"],
+        # From a handful of rows LightGBM may draw none at all, and then it gives up.
+        bagging_freq=params["bagging_freq"] if len(X_train) >= 10 else 0,
         random_state=params["random_state"],
         # Native missing-value handling; pair with NaN feature defaults (T2.10).
         zero_as_missing=False,
+        # One thread: a couple of thousand rows gain nothing from more, and on a busy
+        # machine LightGBM's threads wait for each other (50 trees: 0.1 s, or 19 s with 16).
+        n_jobs=1,
         verbose=-1,
     )
+    if objective == "rating":
+        return AnchoredRatingModel.fit(X_train, y_train, weights_train, common, rated_in)
     if objective == "lambdarank":
         model = lgb.LGBMRanker(
             objective="lambdarank",
@@ -254,6 +371,26 @@ def _truncation_level(params: dict[str, Any], group_size: int) -> int:
     """
     level = params.get("lambdarank_truncation_level")
     return max(1, int(level) if level else int(group_size))
+
+
+def gives_ratings(model: Any) -> bool:
+    """False for lambdarank, whose scores are relative. The pick step and the second opinion
+    work on ratings, so they leave those alone."""
+    return not isinstance(model, lgb.LGBMRanker)
+
+
+def taste_model_needs_retraining(bundle: dict | None) -> bool:
+    """True for a saved model that must not be reused: another objective, or the old bug.
+
+    Changing ``model.objective`` changes what the score means (a rating or a relative
+    rank), so scoring a run with the previous model would mix the two.
+    """
+    if not bundle:
+        return False
+    # The oldest files do not name their objective. They hold a regression model.
+    if bundle.get("objective", "regression") != get_settings().model.objective:
+        return True
+    return taste_model_predates_truncation_fix(bundle)
 
 
 def taste_model_predates_truncation_fix(bundle: dict | None) -> bool:
@@ -320,6 +457,8 @@ def train_taste_model(
     The full metric dict is available on the unpickled model bundle under
     ``metrics`` (and is logged at INFO).
     """
+    if not titles:
+        raise ValueError("No ratings found. Import your IMDb ratings first.")
     t0 = time.perf_counter()
     settings = get_settings()
     cfg = settings.model
@@ -342,25 +481,22 @@ def train_taste_model(
     rated_labels = np.array([float(t.user_rating) for t in titles], dtype=float)
 
     # ------- Recency-decay weights (T1.4) ------------------------------------
-    if cfg.decay.enabled:
-        rated_weights = _compute_recency_weights(
-            titles,
-            half_life_days=cfg.decay.half_life_days,
-            min_weight=cfg.decay.min_weight,
-            fallback_weight=cfg.decay.fallback_weight,
-        )
-        logger.info(
-            "Recency decay: half_life=%d days, weights mean=%.3f min=%.3f max=%.3f",
-            cfg.decay.half_life_days,
-            float(rated_weights.mean()),
-            float(rated_weights.min()),
-            float(rated_weights.max()),
-        )
-    else:
-        rated_weights = np.ones(len(titles), dtype=float)
+    rated_weights = _rating_weights(titles, cfg)
+    logger.info(
+        "Row weights: decay=%s mean=%.3f min=%.3f max=%.3f",
+        cfg.decay.enabled,
+        float(rated_weights.mean()),
+        float(rated_weights.min()),
+        float(rated_weights.max()),
+    )
 
     # ------- Extra rows from dismissals + feedback (T2.8, T3.13) -------------
-    extra_training_rows = extra_training_rows or []
+    # A real rating replaces what a thumb or a dismissal said about the same title. Keeping
+    # both would also tell the check below about titles it holds out.
+    rated_ids = {t.imdb_id for t in titles}
+    extra_training_rows = [
+        r for r in extra_training_rows or [] if r.feature_vector.imdb_id not in rated_ids
+    ]
     if extra_training_rows:
         df_extra = features_to_dataframe([r.feature_vector for r in extra_training_rows])
         extra_labels = np.array([r.label for r in extra_training_rows], dtype=float)
@@ -379,66 +515,55 @@ def train_taste_model(
         extra_weights = np.array([], dtype=float)
 
     # ------- Split: rated rows split temporally/randomly --------------------
-    if cfg.split.mode == "temporal":
-        train_idx, test_idx = _temporal_split_indices(titles, cfg.test_size)
-        logger.info(
-            "Temporal split: %d train (%s..%s), %d test (%s..%s)",
-            len(train_idx),
-            _date_key(titles[train_idx[0]]),
-            _date_key(titles[train_idx[-1]]),
-            len(test_idx),
-            _date_key(titles[test_idx[0]]),
-            _date_key(titles[test_idx[-1]]),
-        )
-    else:
-        train_idx, test_idx = _random_split_indices(len(titles), cfg.test_size, cfg.random_state)
-        logger.info("Random split: %d train, %d test", len(train_idx), len(test_idx))
-
-    # Extra rows always join the training side — they don't have a meaningful
-    # date and we don't want to evaluate on them.
-    X_train = pd.concat([df_rated.iloc[train_idx], df_extra], ignore_index=True)
-    y_train = np.concatenate([rated_labels[train_idx], extra_labels])
-    w_train = np.concatenate([rated_weights[train_idx], extra_weights])
-
-    X_test = df_rated.iloc[test_idx].reset_index(drop=True)
-    y_test = rated_labels[test_idx]
-    test_ids = [titles[i].imdb_id for i in test_idx]
-
-    feature_names = list(df_rated.columns)
+    train_idx, test_idx = _split_indices(titles, cfg)
     logger.info(
-        "Feature matrix: train=%dx%d, test=%dx%d (extra rows=%d)",
-        X_train.shape[0],
-        X_train.shape[1],
-        X_test.shape[0],
-        X_test.shape[1],
-        len(extra_training_rows),
+        "Split (%s): %d train (%s..%s), %d test (%s..%s)",
+        cfg.split.mode,
+        len(train_idx),
+        _date_key(titles[train_idx[0]]),
+        _date_key(titles[train_idx[-1]]),
+        len(test_idx),
+        _date_key(titles[test_idx[0]]),
+        _date_key(titles[test_idx[-1]]),
     )
 
+    people = (rated_actors, rated_writers, rated_composers, rated_cinematographers)
+
+    def table_knowing(index: list[int]) -> pd.DataFrame:
+        return _features_knowing(titles, index, taste.genre_pairs, *people)
+
+    feature_names = _model_columns(df_rated, cfg.objective)
+    # The extra rows were made with the profile of all titles. An objective that uses those
+    # columns would learn about held-out titles from them, so there they stay out of every
+    # test and only join the final model.
+    n_extra = len(df_extra)
+    n_extra_tested = 0 if any(map(rests_on_own_ratings, feature_names)) else n_extra
+
+    def fit(table: pd.DataFrame, index: list[int], params: dict[str, Any], n: int) -> Any:
+        """The model learned from these titles and the first ``n`` extra rows."""
+        part = [titles[i] for i in index]
+        return _fit_estimator(
+            pd.concat([table.iloc[index], df_extra.iloc[:n]], ignore_index=True)[feature_names],
+            np.concatenate([rated_labels[index], extra_labels[:n]]),
+            np.concatenate([_rating_weights(part, cfg), extra_weights[:n]]),
+            np.concatenate([_rated_in(part), np.full(n, np.nan)]),
+            objective=cfg.objective,
+            params=params,
+        )
+
     # ------- Hyperparameter base + Optuna search (T1.2) ----------------------
-    base_params: dict[str, Any] = {
-        "n_estimators": cfg.n_estimators,
-        "learning_rate": cfg.learning_rate,
-        "max_depth": cfg.max_depth,
-        "num_leaves": cfg.num_leaves,
-        "min_child_samples": cfg.min_child_samples,
-        "reg_alpha": cfg.reg_alpha,
-        "reg_lambda": cfg.reg_lambda,
-        "feature_fraction": cfg.feature_fraction,
-        "bagging_fraction": cfg.bagging_fraction,
-        "bagging_freq": cfg.bagging_freq,
-        "random_state": cfg.random_state,
-        "lambdarank_truncation_level": cfg.lambdarank_truncation_level,
-    }
+    base_params = lgb_params(cfg)
     best_params: dict[str, Any] = {}
     if cfg.optuna.enabled:
+        # Judged on a second split inside the training titles. The best of 25 tries on the
+        # held-out titles would look better on those same titles than it really is.
+        inner, tune = _split_indices([titles[i] for i in train_idx], cfg)
+        inner_idx, tune_idx = [train_idx[i] for i in inner], [train_idx[i] for i in tune]
+        table = table_knowing(inner_idx)
         best_params = _run_optuna(
-            X_train=X_train,
-            y_train=y_train,
-            w_train=w_train,
-            X_test=X_test,
-            y_test=y_test,
-            test_ids=test_ids,
-            objective=cfg.objective,
+            fit=lambda params: fit(table, inner_idx, params, n_extra_tested),
+            X_tune=table.iloc[tune_idx][feature_names],
+            y_tune=rated_labels[tune_idx],
             base_params=base_params,
             k=cfg.ndcg_at_k,
             n_trials=cfg.optuna.n_trials,
@@ -446,49 +571,61 @@ def train_taste_model(
         )
         base_params.update(best_params)
 
-    # ------- Fit ------------------------------------------------------------
+    # ------- Held-out check --------------------------------------------------
+    df_past = table_knowing(train_idx)
+    X_test, y_test = df_past.iloc[test_idx][feature_names], rated_labels[test_idx]
+    test_ids = [titles[i].imdb_id for i in test_idx]
+    check = fit(df_past, train_idx, base_params, n_extra_tested)
+    y_pred = np.asarray(check.predict(X_test), dtype=float)
+    metrics = _compute_holdout_metrics(y_test, y_pred, test_ids, cfg.ndcg_at_k)
+    # The number to beat: the IMDb rating itself, put on the user's scale by a line.
+    line = ImdbLine(
+        df_past[RATING_COLUMN].iloc[train_idx],
+        rated_labels[train_idx],
+        _rating_weights([titles[i] for i in train_idx], cfg),
+    )
+    baseline = _compute_holdout_metrics(
+        y_test, line.predict(X_test[RATING_COLUMN]), test_ids, cfg.ndcg_at_k
+    )
+    metrics.update({f"imdb_{name}": value for name, value in baseline.items()})
     logger.info(
-        "Training LightGBM (%s): n_est=%d lr=%.4f num_leaves=%d max_depth=%d",
+        "Held-out check (model / plain IMDb rating): %s",
+        ", ".join(f"{name}={metrics[name]:.4f}/{value:.4f}" for name, value in baseline.items()),
+    )
+
+    # ------- Fit on every rating ---------------------------------------------
+    logger.info(
+        "Training LightGBM (%s) on %d titles and %d extra rows, %d columns: n_est=%d lr=%.4f "
+        "num_leaves=%d max_depth=%d",
         cfg.objective,
+        len(titles),
+        len(extra_training_rows),
+        len(feature_names),
         base_params["n_estimators"],
         base_params["learning_rate"],
         base_params["num_leaves"],
         base_params["max_depth"],
     )
     fit_start = time.perf_counter()
-    model = _fit_estimator(
-        X_train,
-        y_train,
-        w_train,
-        objective=cfg.objective,
-        params=base_params,
-    )
+    model = fit(df_rated, list(range(len(titles))), base_params, n_extra)
     logger.info("Model fitting completed in %.2fs", time.perf_counter() - fit_start)
-
-    # ------- Evaluate -------------------------------------------------------
-    y_pred = np.asarray(model.predict(X_test), dtype=float)
-    metrics = _compute_holdout_metrics(y_test, y_pred, test_ids, cfg.ndcg_at_k)
-    logger.info(
-        "Holdout metrics: %s",
-        ", ".join(f"{k}={v:.4f}" for k, v in metrics.items()),
-    )
 
     # ------- Cross-validation (T2.9) ----------------------------------------
     cv_metrics: dict[str, float] = {}
     if cfg.cv.enabled:
         cv_metrics = _cross_validate(
-            X_all=df_rated,
+            X_all=df_rated[feature_names],
             y_all=rated_labels,
-            w_all=rated_weights,
-            X_extra=df_extra,
-            y_extra=extra_labels,
-            w_extra=extra_weights,
+            X_extra=df_extra.iloc[:n_extra_tested][feature_names],
+            y_extra=extra_labels[:n_extra_tested],
+            w_extra=extra_weights[:n_extra_tested],
             titles=titles,
             objective=cfg.objective,
             params=base_params,
             n_folds=cfg.cv.n_folds,
             strategy=cfg.cv.strategy,
             k=cfg.ndcg_at_k,
+            table_knowing=table_knowing,
         )
         logger.info(
             "CV metrics (%d folds, %s): %s",
@@ -503,7 +640,7 @@ def train_taste_model(
         try:
             import shap
 
-            shap_explainer = shap.TreeExplainer(model)
+            shap_explainer = shap.TreeExplainer(getattr(model, "booster", model))
             logger.info("SHAP TreeExplainer built (%d features).", len(feature_names))
         except Exception as e:  # noqa: BLE001
             logger.warning("SHAP explainer not available — falling back to heuristic: %s", e)
@@ -553,19 +690,15 @@ def train_taste_model(
 
 def _run_optuna(
     *,
-    X_train: pd.DataFrame,
-    y_train: np.ndarray,
-    w_train: np.ndarray,
-    X_test: pd.DataFrame,
-    y_test: np.ndarray,
-    test_ids: list[str],
-    objective: str,
+    fit: Callable[[dict[str, Any]], Any],
+    X_tune: pd.DataFrame,
+    y_tune: np.ndarray,
     base_params: dict[str, Any],
     k: int,
     n_trials: int,
     timeout_seconds: int,
 ) -> dict[str, Any]:
-    """Run a TPE search maximising NDCG@k on the holdout."""
+    """TPE search for the parameters whose ``fit`` gets the best NDCG@k on the tuning titles."""
     try:
         import optuna
     except ImportError:
@@ -587,9 +720,8 @@ def _run_optuna(
             bagging_fraction=trial.suggest_float("bagging_fraction", 0.6, 1.0),
         )
         try:
-            m = _fit_estimator(X_train, y_train, w_train, objective=objective, params=params)
-            preds = np.asarray(m.predict(X_test), dtype=float)
-            return float(ndcg_at_k_from_scores(y_test.tolist(), preds.tolist(), k))
+            preds = np.asarray(fit(params).predict(X_tune), dtype=float)
+            return float(ndcg_at_k_from_scores(y_tune.tolist(), preds.tolist(), k))
         except Exception:
             return 0.0
 
@@ -615,7 +747,6 @@ def _cross_validate(
     *,
     X_all: pd.DataFrame,
     y_all: np.ndarray,
-    w_all: np.ndarray,
     X_extra: pd.DataFrame,
     y_extra: np.ndarray,
     w_extra: np.ndarray,
@@ -625,20 +756,20 @@ def _cross_validate(
     n_folds: int,
     strategy: str,
     k: int,
+    table_knowing: Callable[[list[int]], pd.DataFrame] | None = None,
 ) -> dict[str, float]:
-    """Return mean/std NDCG@k across folds."""
+    """Return mean/std NDCG@k across folds.
+
+    ``table_knowing(rows)`` gives the features as they look when only those titles have been
+    rated. Without it every fold uses ``X_all``, which is only honest if no column in there
+    was computed from the ratings.
+    """
     if strategy == "temporal":
         order = sorted(range(len(titles)), key=lambda i: (_date_key(titles[i]), titles[i].imdb_id))
-        X_sorted = X_all.iloc[order].reset_index(drop=True)
-        y_sorted = y_all[order]
-        w_sorted = w_all[order]
         folds = _expanding_window_folds(len(titles), n_folds)
     else:  # random
         rng = np.random.default_rng(params.get("random_state", 42))
-        perm = rng.permutation(len(titles))
-        X_sorted = X_all.iloc[perm].reset_index(drop=True)
-        y_sorted = y_all[perm]
-        w_sorted = w_all[perm]
+        order = rng.permutation(len(titles)).tolist()
         fold_size = max(1, len(titles) // n_folds)
         folds = [
             (
@@ -647,22 +778,26 @@ def _cross_validate(
             )
             for f in range(n_folds)
         ]
+    rated_in = _rated_in(titles)
 
     scores: list[float] = []
-    for fi, (tr, te) in enumerate(folds):
-        if not tr or not te:
+    for fi, (train, test) in enumerate(folds):
+        if not train or not test:
             continue
-        Xtr = pd.concat([X_sorted.iloc[tr], X_extra], ignore_index=True)
-        ytr = np.concatenate([y_sorted[tr], y_extra])
-        wtr = np.concatenate([w_sorted[tr], w_extra])
-        Xte = X_sorted.iloc[te].reset_index(drop=True)
-        yte = y_sorted[te]
-        # ids_sorted is kept aligned in case a future fold-level diagnostic
-        # needs the per-row IDs — not used here, so don't bind it locally.
+        tr, te = [order[i] for i in train], [order[i] for i in test]
+        weights = _rating_weights([titles[i] for i in tr], get_settings().model)
         try:
-            m = _fit_estimator(Xtr, ytr, wtr, objective=objective, params=params)
-            preds = np.asarray(m.predict(Xte), dtype=float)
-            score = ndcg_at_k_from_scores(yte.tolist(), preds.tolist(), k)
+            table = X_all if table_knowing is None else table_knowing(tr)[X_all.columns]
+            m = _fit_estimator(
+                pd.concat([table.iloc[tr], X_extra], ignore_index=True),
+                np.concatenate([y_all[tr], y_extra]),
+                np.concatenate([weights, w_extra]),
+                np.concatenate([rated_in[tr], np.full(len(y_extra), np.nan)]),
+                objective=objective,
+                params=params,
+            )
+            preds = np.asarray(m.predict(table.iloc[te]), dtype=float)
+            score = ndcg_at_k_from_scores(y_all[te].tolist(), preds.tolist(), k)
             scores.append(float(score))
             logger.info("CV fold %d/%d: NDCG@%d=%.4f", fi + 1, len(folds), k, score)
         except Exception as e:  # noqa: BLE001
@@ -691,32 +826,13 @@ def cross_validate(
     settings = get_settings()
     cfg = settings.model
     taste = build_taste_profile(titles, rated_actors)
-    feats = [rated_title_to_features(t, taste) for t in titles]
-    df = features_to_dataframe(feats)
+
+    def table_knowing(index: list[int]) -> pd.DataFrame:
+        return _features_knowing(titles, index, taste.genre_pairs, rated_actors)
+
+    df = features_to_dataframe([rated_title_to_features(t, taste) for t in titles])
     y = np.array([float(t.user_rating) for t in titles], dtype=float)
-    w = (
-        _compute_recency_weights(
-            titles,
-            cfg.decay.half_life_days,
-            cfg.decay.min_weight,
-            cfg.decay.fallback_weight,
-        )
-        if cfg.decay.enabled
-        else np.ones(len(titles))
-    )
-    params = {
-        "n_estimators": cfg.n_estimators,
-        "learning_rate": cfg.learning_rate,
-        "max_depth": cfg.max_depth,
-        "num_leaves": cfg.num_leaves,
-        "min_child_samples": cfg.min_child_samples,
-        "reg_alpha": cfg.reg_alpha,
-        "reg_lambda": cfg.reg_lambda,
-        "feature_fraction": cfg.feature_fraction,
-        "bagging_fraction": cfg.bagging_fraction,
-        "bagging_freq": cfg.bagging_freq,
-        "random_state": cfg.random_state,
-    }
+    params = lgb_params(cfg)
     # LOO fallback: with fewer than 100 ratings, each fold tests a single title
     # so every data point is evaluated exactly once.
     effective_n_folds = max(1, len(titles) - 1) if len(titles) < 100 else n_folds
@@ -727,10 +843,10 @@ def cross_validate(
             effective_n_folds,
             n_folds,
         )
+    df = df[_model_columns(df, cfg.objective)]
     return _cross_validate(
         X_all=df,
         y_all=y,
-        w_all=w,
         X_extra=df.iloc[0:0],  # keeps the dtypes; see train_taste_model
         y_extra=np.array([]),
         w_extra=np.array([]),
@@ -740,6 +856,7 @@ def cross_validate(
         n_folds=effective_n_folds,
         strategy=strategy,
         k=cfg.ndcg_at_k,
+        table_knowing=table_knowing,
     )
 
 
@@ -809,29 +926,43 @@ def load_model_bundle() -> dict | None:
         return bundle
 
 
+def _feature_chunks(
+    features: list[FeatureVector], feature_names: list[str], size: int = 20_000
+) -> Iterator[pd.DataFrame]:
+    """Model input for many titles, a slice at a time.
+
+    The whole catalogue as one table is 140,000 rows by some 260 columns.
+    """
+    for start in range(0, len(features), size):
+        table = features_to_dataframe(features[start : start + size])
+        missing = [c for c in feature_names if c not in table.columns]
+        if missing:
+            logger.debug("Adding %d missing columns: %s", len(missing), missing)
+            table = table.assign(**{c: float("nan") for c in missing})
+        yield table[feature_names]
+
+
 def predict_scores(
     model: Any,
     feature_names: list[str],
     features: list[FeatureVector],
 ) -> list[float]:
-    """Predict raw model scores for a list of feature vectors.
+    """Predict scores on the 1-10 scale for a list of feature vectors.
 
+    For ``rating`` and ``regression`` the output is an expected rating, clipped to [1, 10].
     For ``lambdarank``, the model output is an unbounded relevance score (not
     a 1-10 rating). We rescale to the 1-10 display range using min-max over
     the batch so the UI score chips stay comparable to the legacy pipeline.
-    For ``regression`` we still clip to [1, 10].
     """
     if not features:
         return []
     t0 = time.perf_counter()
-    X = features_to_dataframe(features)
-    missing = [c for c in feature_names if c not in X.columns]
-    if missing:
-        logger.debug("Adding %d missing columns: %s", len(missing), missing)
-        X = X.assign(**{c: float("nan") for c in missing})
-    X = X[feature_names]
-
-    raw = np.asarray(model.predict(X), dtype=float)
+    raw = np.concatenate(
+        [
+            np.asarray(model.predict(X), dtype=float)
+            for X in _feature_chunks(features, feature_names)
+        ]
+    )
 
     is_ranker = isinstance(model, lgb.LGBMRanker)
     if is_ranker and raw.size > 1:
@@ -874,14 +1005,13 @@ def predict_leaf_indices(
     """
     if not features:
         return np.zeros((0, 0), dtype=np.int32)
-    X = features_to_dataframe(features)
-    missing = [c for c in feature_names if c not in X.columns]
-    if missing:
-        X = X.assign(**{c: float("nan") for c in missing})
-    X = X[feature_names]
-    # Both LGBMRegressor.predict and LGBMRanker.predict expose pred_leaf.
-    leaves = model.predict(X, pred_leaf=True)
-    return np.asarray(leaves, dtype=np.int32)
+    # Every model class here exposes pred_leaf.
+    return np.concatenate(
+        [
+            np.asarray(model.predict(X, pred_leaf=True), dtype=np.int32)
+            for X in _feature_chunks(features, feature_names)
+        ]
+    )
 
 
 def get_feature_importances(
@@ -952,6 +1082,10 @@ def explain_predictions(
     if sv.ndim == 3:
         # Multi-output (shouldn't happen for ranking/regression but defend)
         sv = sv[:, :, 0]
+    if isinstance(bundle["model"], AnchoredRatingModel):
+        # SHAP only knows the trees. The other half of the prediction is a sum of terms.
+        facts = bundle["model"].base.contributions(df)
+        sv = sv + facts.reindex(columns=feature_names, fill_value=0.0).to_numpy()
     for row_idx in range(sv.shape[0]):
         contribs = list(zip(feature_names, [float(x) for x in sv[row_idx]]))
         contribs.sort(key=lambda x: abs(x[1]), reverse=True)

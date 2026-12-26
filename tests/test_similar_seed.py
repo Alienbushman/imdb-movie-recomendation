@@ -18,6 +18,7 @@ import app.services.pipeline as pl
 from app.core.config import get_settings
 from app.main import app
 from app.models.schemas import CandidateTitle
+from app.services import similar
 from app.services.scored_store import save_scored
 
 RATINGS_HEADER = (
@@ -70,6 +71,22 @@ def test_seed_only_in_the_ratings_csv_is_200(client, tmp_path):
     res = client.get("/api/v1/similar/tt0000009")
     assert res.status_code == 200, res.text
     assert [r["imdb_id"] for r in res.json()["results"]][0] == "tt0000003"
+
+
+def test_the_trees_compare_only_titles_that_are_described(client, monkeypatch):
+    """All titles without a description end up in the same leaves, whatever their genre."""
+    monkeypatch.setattr(get_settings().similarity, "method", "leaves")
+    monkeypatch.setattr(similar, "load_title_traits", lambda: {"tt0000001": ()})
+    monkeypatch.setattr(
+        "app.services.leaf_similarity.find_similar_by_leaves",
+        lambda _id, top_n: [("tt0000003", 0.9), ("tt0000002", 0.1), ("tt0000001", 0.1)],
+    )
+
+    def nearest(seed: str) -> str:
+        return client.get(f"/api/v1/similar/{seed}").json()["results"][0]["imdb_id"]
+
+    assert nearest("tt0000001") == "tt0000003"  # described: the trees decide
+    assert nearest("tt0000002") == "tt0000001"  # not described: the one of the same genre
 
 
 def test_unknown_seed_is_404(client):

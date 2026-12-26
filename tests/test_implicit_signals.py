@@ -9,13 +9,14 @@ Covers:
 from __future__ import annotations
 
 import json
+import sqlite3
 import tempfile
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-from app.models.schemas import TasteProfile
+from app.models.schemas import CandidateTitle, TasteProfile
 from app.services.model import ExtraTrainingRow
 
 
@@ -268,6 +269,28 @@ class TestBuildImplicitTrainingRows:
         assert len(feedback_up) == 1
         assert feedback_up[0].label == 9.0
 
+    def test_not_interested_weighs_as_little_as_a_dismissal(self):
+        from app.services.implicit_signals import build_implicit_training_rows
+        from app.models.schemas import CandidateTitle
+
+        cfg = self._mock_cfg(use_dismissals=False, use_feedback=True)
+        cfg.dismissal_weight = 0.02
+        mock_settings = MagicMock()
+        mock_settings.model.training = cfg
+        cands = {i: CandidateTitle(**_make_candidate_dict(imdb_id=i)) for i in ("tt1", "tt2")}
+        kinds = {"tt1": {"kind": "not_interested"}, "tt2": {"kind": "down"}}
+        with (
+            patch("app.services.implicit_signals.get_settings", return_value=mock_settings),
+            patch("app.services.implicit_signals.get_feedback_map", return_value=kinds),
+            patch(
+                "app.services.implicit_signals._lookup_from_db",
+                side_effect=lambda ids: {i: cands[i] for i in ids},
+            ),
+        ):
+            rows = build_implicit_training_rows(_make_taste())
+        weights = {r.source: r.weight for r in rows}
+        assert weights == {"feedback_not_interested": 0.02, "feedback_down": 0.3}
+
     def test_both_disabled_returns_empty(self):
         from app.services.implicit_signals import build_implicit_training_rows
 
@@ -294,6 +317,21 @@ class TestLookupHelpers:
         with patch("app.services.implicit_signals._SCORED_DB_PATH", Path("/nonexistent/path.db")):
             result = _lookup_from_db({"tt0000001"})
         assert result == {}
+
+    def test_lookup_from_db_skips_a_damaged_row(self, tmp_path):
+        from app.services import scored_store
+        from app.services.implicit_signals import _lookup_from_db
+
+        path = tmp_path / "scored.db"
+        good, bad = (CandidateTitle(**_make_candidate_dict(f"tt{i}")) for i in (1, 2))
+        with patch.object(scored_store, "_db_path", lambda: path):
+            scored_store.save_scored([(good, 7.0), (bad, 7.0)])
+        conn = sqlite3.connect(path)
+        conn.execute("UPDATE scored_candidates SET genres = 'not json' WHERE imdb_id = 'tt2'")
+        conn.commit()
+        conn.close()
+        with patch("app.services.implicit_signals._SCORED_DB_PATH", path):
+            assert list(_lookup_from_db({"tt1", "tt2"})) == ["tt1"]
 
     def test_lookup_from_cache_missing_file_returns_empty(self):
         from app.services.implicit_signals import _lookup_from_cache

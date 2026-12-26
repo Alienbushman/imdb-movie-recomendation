@@ -1,5 +1,7 @@
 """Unit tests for app.services.features — feature engineering logic."""
 
+import json
+
 import numpy as np
 import pytest
 
@@ -420,10 +422,22 @@ class TestTitleToFeatures:
         assert fv.runtime_mins == 148.0
         assert fv.is_anime is False
 
-    def test_rated_title_animation_flag(self):
+    def test_rated_animation_is_anime_only_when_the_anime_list_has_it(self, monkeypatch):
+        """The catalogue goes by that list too. "Any animation" made Pixar films anime."""
         title = _make_rated(genres=["Animation", "Comedy"])
-        fv = rated_title_to_features(title)
-        assert fv.is_anime is True
+        monkeypatch.setattr("app.services.candidates.anime_ids", lambda: {"tt-another"})
+        assert rated_title_to_features(title).is_anime is False
+        monkeypatch.setattr("app.services.candidates.anime_ids", lambda: {title.imdb_id})
+        assert rated_title_to_features(title).is_anime is True
+        # Without the list the genre is the best guess there is.
+        monkeypatch.setattr("app.services.candidates.anime_ids", set)
+        assert rated_title_to_features(title).is_anime is True
+
+    def test_export_and_dataset_type_names_give_the_same_flag(self):
+        for exported, dataset in (("TV Series", "tvSeries"), ("TV Mini Series", "tvMiniSeries")):
+            flags = _build_type_flags(exported)
+            assert flags == _build_type_flags(dataset)
+            assert sum(flags.values()) == 1
 
     def test_rated_title_with_taste(self):
         taste = TasteProfile(director_avg={"Director A": 9.0}, actor_avg={})
@@ -516,3 +530,50 @@ class TestFeatureVectorToArray:
         df = features_to_dataframe([fv])
         arr = feature_vector_to_array(fv, list(df.columns))
         assert arr.dtype == float
+
+
+@pytest.mark.parametrize(
+    "content", ['[{"imdb_id": "tt1"}, {"imdb', '{"message": "Not Found"}', '["tt1", null]', "3"]
+)
+def test_a_damaged_anime_list_does_not_stop_a_run(tmp_path, monkeypatch, content):
+    """Cut off by an interrupted download, or an error message in its place: it is never
+    fetched again by itself."""
+    from app.services import candidates
+    from app.services.features import rated_title_is_anime
+
+    monkeypatch.setattr(candidates, "_dataset_dir", lambda: tmp_path)
+    monkeypatch.setattr(candidates, "_anime_ids_memo", None)
+    (tmp_path / "anime-list-mini.json").write_text(content)
+    assert candidates.anime_ids() == set()
+    assert rated_title_is_anime("tt1", ["Animation"]) and not rated_title_is_anime("tt1", ["Drama"])
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        ["tt1", "tt2,tt3", None],  # the file until 2026
+        [["tt1"], ["tt2", "tt3"], [], None],  # the file since then
+        ["tt1", ["tt2, tt3", None, 7, ""], {"a": 1}, 5],  # mixed, with nonsense in between
+    ],
+)
+def test_an_anime_entry_can_hold_text_or_a_list_of_ids(tmp_path, monkeypatch, fields):
+    """Reading only one of the two would leave the other kind of server with no anime IDs."""
+    from app.services import candidates
+
+    monkeypatch.setattr(candidates, "_dataset_dir", lambda: tmp_path)
+    monkeypatch.setattr(candidates, "_anime_ids_memo", None)
+    entries = [{"imdb_id": field} for field in fields]
+    (tmp_path / "anime-list-mini.json").write_text(json.dumps(entries))
+    assert candidates.anime_ids() == {"tt1", "tt2", "tt3"}
+
+
+def test_an_anime_list_without_readable_ids_gives_a_warning(tmp_path, monkeypatch, caplog):
+    """It costs a quarter of the anime marks, and nothing else would show it."""
+    from app.services import candidates
+
+    monkeypatch.setattr(candidates, "_dataset_dir", lambda: tmp_path)
+    monkeypatch.setattr(candidates, "_anime_ids_memo", None)
+    (tmp_path / "anime-list-mini.json").write_text('[{"imdb_id": {"new": "shape"}}]')
+    with caplog.at_level("WARNING", logger="app.services.candidates"):
+        assert candidates.anime_ids() == set()
+    assert "Has its format changed" in caplog.text

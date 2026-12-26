@@ -4,16 +4,17 @@ Converts a ``CandidateTitle`` or ``RatedTitle`` into a flat ``FeatureVector``
 dataclass, then serialises it into a numpy array for training and inference.
 
 Feature categories (~100+ total):
-- Genre affinity (23 flags) — fraction of user's rated titles that share each genre
-- Genre interaction pairs (N) — product of two affinity scores for common genre combos
+- Genre affinity (23 columns) — the user's average rating per genre, the same for every title
+- Genre interaction pairs (N) — yes/no: the title has both genres of a common pair
 - Director / actor taste (4) — mean and count of user's ratings for a title's crew
 - Writer taste (4) — same as director/actor but for credited writers
 - Composer / cinematographer taste (4) — same for below-the-line crew
-- Language affinity (14 flags) — fraction of rated titles matching each language
-- Title-type flags (4) — movie, short, tvSeries, tvMiniSeries
+- Language flags (14) — yes/no per language
+- Title-type flags (4) — movie, tvSeries, tvMiniSeries, tvMovie
 - Popularity / age (3) — log vote count, title age in years, IMDB average rating
-- TMDB keyword affinity (3) — optional; zero-filled when TMDB_API_KEY is absent
-- OMDb critic scores (4) — optional; zero-filled when OMDB_API_KEY is absent
+- TMDB keyword affinity (3) — optional; NaN / 0 when TMDB_API_KEY is absent
+- OMDb critic scores (4) — optional; NaN when OMDB_API_KEY is absent
+- Title description (161) — what the title is like, from ``title_traits``; NaN when unknown
 
 IMPORTANT: ``feature_vector_to_array()`` must produce columns in the exact same
 order for both training (``features_to_dataframe``) and inference. Adding a new
@@ -30,6 +31,7 @@ import pandas as pd
 
 from app.core.config import get_settings
 from app.models.schemas import CandidateTitle, FeatureVector, RatedTitle, TasteProfile
+from app.services.title_traits import DESCRIPTION_COLUMNS, description_matrix, shipped_ids
 
 logger = logging.getLogger(__name__)
 
@@ -203,8 +205,12 @@ def _build_language_flags(language: str | None, top_languages: list[str]) -> dic
 
 
 def _build_type_flags(title_type: str) -> dict[str, int]:
-    """Subtask 5: One-hot encode title type."""
-    tt = title_type.lower()
+    """Subtask 5: One-hot encode title type.
+
+    The ratings export says "TV Series" where the datasets say "tvSeries". Spaces are
+    dropped so a rated series and an unrated one get the same flag.
+    """
+    tt = title_type.lower().replace(" ", "")
     return {f"type_{t}": int(tt == t) for t in ALL_TITLE_TYPES}
 
 
@@ -339,6 +345,19 @@ def _compute_taste_features(
     }
 
 
+def rated_title_is_anime(imdb_id: str, genres: list[str]) -> bool:
+    """Whether a rated title is anime, by the same list the catalogue uses.
+
+    Calling every rated animation "anime" taught the model that Pixar films are anime
+    and then asked it about a catalogue where they are not. The ratings export has no
+    language, so the catalogue's fallback for unlisted Japanese animation cannot apply.
+    """
+    from app.services.candidates import anime_ids
+
+    known = anime_ids()
+    return imdb_id in known if known else "Animation" in genres
+
+
 def rated_title_to_features(
     title: RatedTitle,
     taste: TasteProfile | None = None,
@@ -370,7 +389,7 @@ def rated_title_to_features(
         genre_flags=genre_flags,
         decade=derived["decade"],
         rating_vote_ratio=derived["rating_vote_ratio"],
-        is_anime="Animation" in title.genres,
+        is_anime=rated_title_is_anime(title.imdb_id, title.genres),
         director_taste_score=taste_feats["director_taste_score"],
         has_known_director=taste_feats["has_known_director"],
         actor_taste_score=taste_feats["actor_taste_score"],
@@ -395,6 +414,18 @@ def rated_title_to_features(
         cinematographer_taste_score=taste_feats["cinematographer_taste_score"],
         has_known_cinematographer=taste_feats["has_known_cinematographer"],
     )
+
+
+def held_out_to_features(title: RatedTitle, taste: TasteProfile | None = None) -> FeatureVector:
+    """A rated title as the catalogue would have shown it before it was rated.
+
+    That is without the local extra description, which exists only because the title was
+    rated in the end (see ``title_traits``). An unrated title that little known has none.
+    """
+    features = rated_title_to_features(title, taste)
+    if title.imdb_id in shipped_ids():
+        return features
+    return features.model_copy(update={"imdb_id": ""})
 
 
 def candidate_to_features(
@@ -520,7 +551,13 @@ def features_to_dataframe(features: list[FeatureVector]) -> pd.DataFrame:
         # Subtask 6: genre pair flags
         row.update(fv.genre_pair_flags)
         rows.append(row)
-    return pd.DataFrame(rows)
+    table = pd.DataFrame(rows)
+    described = pd.DataFrame(
+        description_matrix([fv.imdb_id for fv in features]),
+        columns=list(DESCRIPTION_COLUMNS),
+        index=table.index,
+    )
+    return pd.concat([table, described], axis=1)
 
 
 def feature_vector_to_array(fv: FeatureVector, feature_names: list[str]) -> np.ndarray:
@@ -571,6 +608,7 @@ def feature_vector_to_array(fv: FeatureVector, feature_names: list[str]) -> np.n
     row.update(fv.language_flags)
     row.update(fv.type_flags)
     row.update(fv.genre_pair_flags)
+    row.update(zip(DESCRIPTION_COLUMNS, description_matrix([fv.imdb_id])[0]))
     missing = [name for name in feature_names if name not in row]
     assert not missing, f"feature_vector_to_array missing keys: {missing}"
     return np.array([row[name] for name in feature_names], dtype=float)

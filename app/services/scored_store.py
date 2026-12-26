@@ -21,6 +21,7 @@ import gzip
 import json
 import logging
 import sqlite3
+from collections.abc import Iterable
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -86,12 +87,24 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE scored_candidates ADD COLUMN keywords TEXT NOT NULL DEFAULT '[]'")
     except sqlite3.OperationalError:
         pass  # column already exists
+    # What the lists are ordered by, and the language model's rating that went into the score
+    # (NULL for most titles). Both are NULL in rows scored before the columns existed.
+    for column in ("rank_score", "second_opinion"):
+        try:
+            conn.execute(f"ALTER TABLE scored_candidates ADD COLUMN {column} REAL")
+        except sqlite3.OperationalError:
+            pass  # column already exists
     conn.execute("CREATE INDEX IF NOT EXISTS idx_score ON scored_candidates(predicted_score DESC)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_type ON scored_candidates(title_type)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_lang ON scored_candidates(language)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_year ON scored_candidates(year)")
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_anime ON scored_candidates(is_anime, predicted_score DESC)"
+    )
+    # The lists are read from the top of this one and stop after a page (query_candidates).
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_rank ON scored_candidates"
+        "(is_anime, COALESCE(rank_score, predicted_score) DESC)"
     )
     conn.execute("""
         CREATE TABLE IF NOT EXISTS people (
@@ -227,6 +240,8 @@ def save_scored(scored: list[tuple[CandidateTitle, float]]) -> None:
                 score,
                 now,
                 json.dumps(getattr(c, "keywords", [])),
+                score if c.rank_score is None else c.rank_score,
+                c.second_opinion,
             )
             for c, score in scored
         ]
@@ -235,8 +250,8 @@ def save_scored(scored: list[tuple[CandidateTitle, float]]) -> None:
             "imdb_id, title, original_title, title_type, year, genres, "
             "imdb_rating, num_votes, runtime_mins, language, languages, "
             "country_code, directors, actors, writers, composers, cinematographers, "
-            "is_anime, predicted_score, scored_at, keywords) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "is_anime, predicted_score, scored_at, keywords, rank_score, second_opinion) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             rows,
         )
         # Rebuild FTS index for title search
@@ -568,18 +583,26 @@ def query_candidates(
     top_n: int,
     dismissed_ids: set[str],
     min_score: float,
+    exclude_anime: bool = False,
 ) -> list[tuple[CandidateTitle, float]]:
-    """Query scored candidates from SQLite with optional filters.
+    """Query scored candidates from SQLite with optional filters, best rank first.
 
     Args:
         title_types: restrict to these IMDB title types; None means any type.
-        anime_only: if True, add WHERE is_anime = 1 (for the animation/anime category).
+        anime_only: if True, only anime (the anime category).
+        exclude_anime: if True, no anime (the movie and series categories).
         dismissed_ids: IDs to exclude — applied in SQL for small sets, Python for large.
     """
     conn = _connect()
     try:
+        # A database written before rank_score and second_opinion is read until the next run.
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(scored_candidates)")}
+        has_rank = "rank_score" in columns
+        order = "COALESCE(rank_score, predicted_score)" if has_rank else "predicted_score"
         params: list = [min_score]
-        where = ["predicted_score >= ?"]
+        # The + keeps SQLite off the predicted_score indexes: most of the catalogue passes
+        # this test, and it would have to sort all of that before the first row.
+        where = ["+predicted_score >= ?" if has_rank else "predicted_score >= ?"]
 
         if title_types is not None:
             type_ph = ",".join("?" * len(title_types))
@@ -588,6 +611,8 @@ def query_candidates(
 
         if anime_only:
             where.append("is_anime = 1")
+        elif exclude_anime:
+            where.append("is_anime = 0")
 
         if filters:
             if filters.min_year is not None:
@@ -625,15 +650,20 @@ def query_candidates(
             where.append(f"imdb_id NOT IN ({d_ph})")
             params.extend(sorted(dismissed_ids))
 
-        sql = (
-            f"SELECT * FROM scored_candidates "
-            f"WHERE {' AND '.join(where)} "
-            f"ORDER BY predicted_score DESC"
-        )
-        rows = conn.execute(sql, params).fetchall()
+        sql = f"SELECT * FROM scored_candidates WHERE {' AND '.join(where)} ORDER BY {order} DESC"
+        return _first_matches(conn.execute(sql, params), filters, dismissed_ids, top_n, columns)
     finally:
         conn.close()
 
+
+def _first_matches(
+    rows: Iterable[sqlite3.Row],
+    filters: RecommendationFilters | None,
+    dismissed_ids: set[str],
+    top_n: int,
+    columns: set[str],
+) -> list[tuple[CandidateTitle, float]]:
+    """The first ``top_n`` rows that also pass the filters SQL cannot apply."""
     large_dismissed = dismissed_ids if len(dismissed_ids) > 500 else set()
     results: list[tuple[CandidateTitle, float]] = []
 
@@ -647,6 +677,8 @@ def query_candidates(
     )
 
     for row in rows:
+        if len(results) >= top_n:
+            break
         if large_dismissed and row["imdb_id"] in large_dismissed:
             continue
 
@@ -692,11 +724,14 @@ def query_candidates(
             writers=json.loads(row["writers"]),
             composers=json.loads(row["composers"]),
             cinematographers=json.loads(row["cinematographers"]),
+            is_anime=bool(row["is_anime"]),
             keywords=keywords,
+            rank_score=row["rank_score"] if "rank_score" in columns else None,
+            second_opinion=row["second_opinion"] if "second_opinion" in columns else None,
         )
         results.append((candidate, row["predicted_score"]))
 
-    return results[:top_n]
+    return results
 
 
 def get_person(name_id: str) -> dict | None:

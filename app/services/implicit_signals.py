@@ -76,7 +76,7 @@ def _lookup_from_db(imdb_ids: set[str]) -> dict[str, CandidateTitle]:
                 is_anime=bool(row["is_anime"]) if "is_anime" in row.keys() else False,
             )
         except (KeyError, json.JSONDecodeError, ValueError) as e:
-            logger.debug("Skipping malformed scored row for %s: %s", row.get("imdb_id"), e)
+            logger.debug("Skipping malformed scored row for %s: %s", row["imdb_id"], e)
     return out
 
 
@@ -172,7 +172,7 @@ def build_implicit_training_rows(taste: TasteProfile) -> list[ExtraTrainingRow]:
                 nots,
                 taste,
                 cfg.feedback_not_interested_label,
-                cfg.feedback_weight,
+                cfg.dismissal_weight,  # the same statement as a dismissal
                 "feedback_not_interested",
             )
         )

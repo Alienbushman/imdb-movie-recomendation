@@ -14,16 +14,9 @@ build/
 .env
 .env.*
 
-# Data (runtime, not in image)
-data/cache/
-data/datasets/
-data/taste_model.pkl
-data/dismissed.json
-data/dismissed_metadata.json
-data/feedback.json
-data/watchlist.csv
-data/watchlist_saved.json
-data/watchlist_saved_metadata.json
+# Data (runtime, not in image). All of it: most files here show what the user has rated.
+# The leading slash leaves app/data/ alone, which is part of the code.
+/data/
 *.pkl
 
 # Frontend

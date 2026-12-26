@@ -63,7 +63,19 @@ def _titles(n: int) -> list[RatedTitle]:
 def cfg(tmp_path, monkeypatch):
     c = get_settings().model
     monkeypatch.setattr(c, "objective", "lambdarank")
-    monkeypatch.setattr(c, "n_estimators", 60)
+    # The hyperparameters lambdarank ran with. Today's defaults belong to "rating".
+    for name, value in dict(
+        n_estimators=60,
+        learning_rate=0.05,
+        max_depth=6,
+        num_leaves=31,
+        min_child_samples=5,
+        reg_lambda=0.0,
+        feature_fraction=1.0,
+        bagging_fraction=1.0,
+        bagging_freq=0,
+    ).items():
+        monkeypatch.setattr(c, name, value)
     monkeypatch.setattr(c, "lambdarank_truncation_level", None)
     monkeypatch.setattr(c.decay, "enabled", False)
     monkeypatch.setattr(c.shap, "enabled", False)

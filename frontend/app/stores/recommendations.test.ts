@@ -105,6 +105,17 @@ describe('useRecommendationsStore', () => {
       store.tab = 'anime'
       expect(store.currentList).toEqual([])
     })
+
+    it('sorts Best Match by rank, not by the predicted rating alone', () => {
+      const store = useRecommendationsStore()
+      const [movie] = makeFakeResponse().movies
+      const obscure = { ...movie!, title: 'Obscure', predicted_score: 9.5, rank_score: 7.1 }
+      const likely = { ...movie!, title: 'Likely', predicted_score: 8.4, rank_score: 8.2 }
+      // A response from before the rank existed has none, and falls back to the rating.
+      const unranked = { ...movie!, title: 'Unranked', predicted_score: 7.9, rank_score: null }
+      store.data = makeFakeResponse({ movies: [obscure, unranked, likely] })
+      expect(store.currentList.map(m => m.title)).toEqual(['Likely', 'Unranked', 'Obscure'])
+    })
   })
 
   describe('loadOrGenerate (first load)', () => {

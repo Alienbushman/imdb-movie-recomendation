@@ -320,7 +320,12 @@ function fmt(n: number | null | undefined, digits = 3) {
             </v-col>
             <v-col cols="6" md="3">
               <div class="text-overline text-medium-emphasis">Spearman</div>
-              <div>{{ fmt(profile.health.spearman, 4) }}</div>
+              <div>
+                {{ fmt(profile.health.spearman, 2) }}
+                <span v-if="profile.health.imdb_spearman != null" class="text-medium-emphasis">
+                  (IMDb rating alone: {{ fmt(profile.health.imdb_spearman, 2) }})
+                </span>
+              </div>
             </v-col>
             <v-col cols="6" md="3">
               <div class="text-overline text-medium-emphasis">Features</div>

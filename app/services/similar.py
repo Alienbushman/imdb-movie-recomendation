@@ -2,8 +2,8 @@
 
 T2.7: ``find_similar`` dispatches by ``settings.similarity.method``. The
 ``"leaves"`` path uses tree-leaf embeddings from the trained LightGBM model
-(see ``leaf_similarity.py``) and ``"jaccard"`` is the legacy heuristic kept
-as a fallback for when no model is available.
+(see ``leaf_similarity.py``) and ``"jaccard"`` is the legacy heuristic, used
+when no model is available or nothing describes the seed (``title_traits.py``).
 """
 
 import json
@@ -22,6 +22,7 @@ from app.services.scored_store import (
     has_scored_results,
     query_all_candidates_lightweight,
 )
+from app.services.title_traits import load_title_traits
 
 logger = logging.getLogger(__name__)
 
@@ -274,7 +275,9 @@ def find_similar(
     # title that never reached the candidate set).
     settings = get_settings()
     leaf_map: dict[str, float] | None = None
-    if settings.similarity.method == "leaves":
+    # The trees tell titles apart by their descriptions. Without one the seed would match
+    # whatever else has none, so the genre and people comparison does better.
+    if settings.similarity.method == "leaves" and imdb_id in load_title_traits():
         from app.services.leaf_similarity import find_similar_by_leaves
 
         # Pull the full set so we can re-rank the filtered candidates ourselves

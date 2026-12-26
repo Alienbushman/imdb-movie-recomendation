@@ -362,7 +362,12 @@ class TestBuildTasteProfile:
         mock_bundle = {
             "trained_at": "2026-05-01T12:00:00Z",
             "objective": "lambdarank",
-            "metrics": {"ndcg_at_10": 0.82, "map_at_10": 0.71, "spearman": 0.75},
+            "metrics": {
+                "ndcg_at_10": 0.82,
+                "map_at_10": 0.71,
+                "spearman": 0.75,
+                "imdb_spearman": 0.5,
+            },
             "feature_names": ["f1", "f2"],
             "best_params": {},
         }
@@ -371,6 +376,7 @@ class TestBuildTasteProfile:
         assert result.health.trained_at == "2026-05-01T12:00:00Z"
         assert result.health.ndcg_at_k == pytest.approx(0.82)
         assert result.health.feature_count == 2
+        assert (result.health.spearman, result.health.imdb_spearman) == (0.75, 0.5)
 
 
 # ---------------------------------------------------------------------------

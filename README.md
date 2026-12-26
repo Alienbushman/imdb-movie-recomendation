@@ -133,7 +133,7 @@ All recommendation endpoints accept optional query parameters:
 | `max_year` | int | Exclude titles after this year |
 | `genres` | list[str] | Only include titles matching any of these genres |
 | `exclude_genres` | list[str] | Exclude titles matching any of these genres |
-| `language` | str | Only include titles in this language |
+| `languages` | list[str] | Only include titles in any of these languages |
 | `exclude_languages` | list[str] | Exclude titles in any of these languages |
 | `min_imdb_rating` | float | Minimum IMDB community rating (0-10) |
 | `max_runtime` | int | Maximum runtime in minutes |
@@ -173,8 +173,10 @@ Edit `config.yaml` — no code changes needed:
 | `recommendations` | `top_n_movies` | `20` | How many movie recommendations to return |
 | `recommendations` | `top_n_series` | `10` | How many series recommendations to return |
 | `recommendations` | `top_n_anime` | `10` | How many anime recommendations to return |
-| `recommendations` | `min_predicted_score` | `6.5` | Model score floor for inclusion |
-| `model` | `n_estimators` | `200` | LightGBM tree count |
+| `recommendations` | `min_predicted_score` | `6.5` | Lowest expected rating (on your own 1-10 scale) that is shown |
+| `ranking` | `plausible_titles` | `500` | How adventurous the lists are: 500 familiar, 2500 further off, 20000 obscure |
+| `ranking` | `second_opinion_weight` | `0.67` | Share of a language model's rating, for titles in `data/second_opinion.csv` ([how to make it](docs/second_opinion.md)) |
+| `model` | `objective` | `rating` | What the model predicts: your rating. `lambdarank` and `regression` are the older objectives, for comparison |
 
 After changing `config.yaml`, restart the server and call `POST /recommendations?retrain=true`.
 
@@ -193,6 +195,10 @@ app/                            # Python backend (FastAPI)
     features.py                 # Feature engineering (genres, derived)
     candidates.py               # Load + cache candidates from IMDB bulk datasets
     model.py                    # Train/load/predict with LightGBM
+    rating_model.py             # The default model: adjusted IMDb rating + LightGBM trees
+    title_traits.py             # What a title is like: traits and topics
+    plausibility.py             # Order by expected rating x chance of a pick
+    second_opinion.py           # Mix in a language model's ratings from a local file
     recommend.py                # Score, filter, rank, and explain recommendations
     scored_store.py             # SQLite persistence for scored candidates
     dismissed.py                # Persistent dismiss list (JSON file)

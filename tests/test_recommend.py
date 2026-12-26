@@ -352,6 +352,23 @@ class TestExplainPrediction:
         explanations = _explain_prediction(fv, {}, candidate, [], [], shap_contribs=shap_contribs)
         assert not any("+−" in e or "+-" in e for e in explanations)
 
+    def test_votes_bullet_says_which_way_it_counts(self):
+        """"Popularity (+0.42)" on a title few people know would read as the opposite."""
+        candidate = _make_candidate(actors=[], directors=[])
+        rated = [
+            _make_rated().model_copy(update={"num_votes": v}) for v in (1_000, 150_000, 2_000_000)
+        ]
+        for votes, word in ((103_000, "Fewer"), (900_000, "More")):
+            fv = self._make_feature_vector(imdb_rating=5.0, num_votes=votes)
+            explanations = _explain_prediction(
+                fv, {}, candidate, rated, [], shap_contribs=[("log_votes", 0.42)]
+            )
+            assert explanations[0] == f"{word} votes than most titles you rate (+0.42)"
+        explanations = _explain_prediction(
+            fv, {}, candidate, [], [], shap_contribs=[("log_votes", 0.42)]
+        )
+        assert not any("votes than" in e for e in explanations)
+
     def test_shap_contribs_unknown_feature_skipped(self):
         """T1.5: features not in _FEATURE_LABELS produce no bullet."""
         fv = self._make_feature_vector(imdb_rating=5.0)

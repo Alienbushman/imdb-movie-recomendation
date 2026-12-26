@@ -2,7 +2,7 @@ from functools import lru_cache
 from pathlib import Path
 
 import yaml
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from pydantic_settings import BaseSettings
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
@@ -55,7 +55,7 @@ class ModelSplitConfig(BaseModel):
 class ModelDecayConfig(BaseModel):
     """T1.4: Per-row sample_weight as exp(-days_since / half_life)."""
 
-    enabled: bool = True
+    enabled: bool = False
     half_life_days: int = 730
     min_weight: float = 0.05
     fallback_weight: float = 0.5
@@ -82,38 +82,38 @@ class ModelTrainingConfig(BaseModel):
 
     use_dismissals: bool = True
     dismissal_label: float = 2.0
-    dismissal_weight: float = 0.3
+    dismissal_weight: float = 0.02
     use_feedback: bool = True
     feedback_up_label: float = 9.0
     feedback_down_label: float = 3.0
     feedback_not_interested_label: float = 2.0
-    feedback_weight: float = 0.3
+    feedback_weight: float = 0.1
 
 
 class ModelShapConfig(BaseModel):
     """T1.5: SHAP TreeExplainer for per-recommendation explanations."""
 
     enabled: bool = True
-    top_k: int = 3
+    top_k: int = 10
 
 
 class ModelConfig(BaseModel):
-    # T1.1: ranking objective + ranking metric
-    objective: str = "lambdarank"  # "lambdarank" | "regression"
+    # What the model predicts: the user's rating, or (T1.1) only an order.
+    objective: str = "rating"  # "rating" | "lambdarank" | "regression"
     metric: str = "ndcg"  # "ndcg" | "map" | "mae" | "rmse"
     ndcg_at_k: int = 10
 
     # Core LGB hyperparameters
-    n_estimators: int = 200
-    learning_rate: float = 0.05
-    max_depth: int = 6
-    num_leaves: int = 31
-    min_child_samples: int = 5
+    n_estimators: int = 250
+    learning_rate: float = 0.03
+    max_depth: int = -1
+    num_leaves: int = 7
+    min_child_samples: int = 25
     reg_alpha: float = 0.0
-    reg_lambda: float = 0.0
-    feature_fraction: float = 1.0
-    bagging_fraction: float = 1.0
-    bagging_freq: int = 0
+    reg_lambda: float = 8.0
+    feature_fraction: float = 0.4
+    bagging_fraction: float = 0.8
+    bagging_freq: int = 1
 
     test_size: float = 0.2
     random_state: int = 42
@@ -136,6 +136,18 @@ class SimilarityConfig(BaseModel):
     """T2.7: similarity engine for /similar/{id}."""
 
     method: str = "leaves"  # "leaves" | "jaccard"
+
+
+class RankingConfig(BaseModel):
+    """How the catalogue is ordered once every title has an expected rating."""
+
+    # How many catalogue titles count as realistic picks, see services/plausibility.py.
+    # 500 keeps the lists familiar, 2500 digs deeper, 20000 is obscure. 0 = order by the
+    # expected rating alone.
+    plausible_titles: int = 500
+    # Share of the expected rating taken from data/second_opinion.csv for titles in it, see
+    # services/second_opinion.py. 0 = ignore the file.
+    second_opinion_weight: float = Field(default=0.67, ge=0, le=1)
 
 
 class MMRConfig(BaseModel):
@@ -168,6 +180,7 @@ class Settings(BaseSettings):
     imdb_datasets: ImdbDatasetsConfig = ImdbDatasetsConfig()
     model: ModelConfig = ModelConfig()
     similarity: SimilarityConfig = SimilarityConfig()
+    ranking: RankingConfig = RankingConfig()
     mmr: MMRConfig = MMRConfig()
     recommendations: RecommendationsConfig = RecommendationsConfig()
     categories: dict[str, CategoryConfig] = {}

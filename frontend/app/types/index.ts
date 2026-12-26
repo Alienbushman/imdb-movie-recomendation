@@ -29,6 +29,8 @@ export interface Recommendation {
   year: number | null
   genres: string[]
   predicted_score: number
+  /** What "Best Match" sorts by: the expected rating, weighed by how likely a pick is */
+  rank_score?: number | null
   imdb_rating: number | null
   explanation: string[]
   actors: string[]
@@ -238,6 +240,8 @@ export interface TasteHealth {
   ndcg_at_k: number | null
   map_at_k: number | null
   spearman: number | null
+  /** The same for the plain IMDb rating: the number to beat */
+  imdb_spearman?: number | null
   feature_count: number | null
   best_params: Record<string, unknown>
 }

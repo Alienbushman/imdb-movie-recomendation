@@ -14,10 +14,15 @@ A personalized movie/series recommendation system that learns your taste from yo
 │   ├── api/routes.py       # All API endpoints
 │   ├── core/config.py      # Settings from config.yaml
 │   ├── models/schemas.py   # Pydantic request/response models
-│   └── services/           # Business logic
+│   ├── second_opinion.py   # Command: write the question for a language model, read its answer
+│   ├── services/           # Business logic
 │       ├── pipeline.py     # Orchestrates the 4-step pipeline
 │       ├── ingest.py       # Parses IMDB watchlist CSV
-│       ├── model.py        # LightGBM training & prediction
+│       ├── model.py        # Training, held-out check, prediction, explanations
+│       ├── rating_model.py # The default model: adjusted IMDb rating + LightGBM trees
+│       ├── title_traits.py # What a title is like: 31 traits, 130 topics (docs/title_traits.md)
+│       ├── plausibility.py # rank_score: expected rating x chance of a pick
+│       ├── second_opinion.py # Mixes in a language model's ratings from a local file, if any
 │       ├── features.py     # Feature engineering (genres, derived)
 │       ├── candidates.py   # IMDB dataset loading & caching
 │       ├── recommend.py    # Scoring, filtering, ranking, explanations
@@ -27,6 +32,8 @@ A personalized movie/series recommendation system that learns your taste from yo
 │       ├── scrape.py       # Fetches IMDB ratings CSV from user URL
 │       ├── tmdb.py         # TMDB API integration (keywords; opt-in via TMDB_API_KEY)
 │       └── omdb.py         # OMDb API integration (critic scores; opt-in via OMDB_API_KEY)
+│   └── data/               # Shipped title description table
+├── eval/                   # Offline evaluation: `uv run python -m eval.run_eval` (see its README)
 ├── frontend/               # Nuxt 4 + Vuetify 4 web UI
 ├── data/                   # Runtime data (not in image, Docker-mounted)
 │   ├── watchlist.csv       # User's IMDB ratings (populated via URL fetch, CSV upload, or manual placement)
@@ -53,9 +60,9 @@ The pipeline runs 4 steps in sequence:
    - CSV upload: user uploads manually exported file via `POST /upload-watchlist`
    - Local file: reads `data/watchlist.csv` directly (legacy / Docker workflow)
    Then parse into `RatedTitle` objects.
-2. **Model** → Train or load a LightGBM regressor on user ratings (~100+ features: 23 genre affinity flags, 4 director/actor taste, 14 language flags, 4 writer taste, 4 title-type flags, N genre pair interactions, 3 popularity/age, 4 composer/cinematographer taste, 3 TMDB keyword, 4 OMDb critic score)
+2. **Model** → Train or load the taste model (`rating_model.py`): the IMDb rating with small, firmly restrained corrections for votes, age, length, type and genre, plus LightGBM trees for what that misses. The trees read IMDb metadata and 161 description columns (31 traits, 130 topics, `title_traits.py`), never a column computed from the user's own ratings. The output is an expected rating on the 1-10 scale. A held-out check next to the plain IMDb rating is logged and stored, then the model is fitted on every rating
 3. **Candidates** → Load IMDB datasets (basics, ratings, principals, names), merge, filter, cache to JSON
-4. **Score & Rank** → Predict scores for all candidates, write to `scored_candidates.db`, build top-N response with explanations
+4. **Score & Rank** → Predict a rating for all candidates, order them by `rank_score` (expected rating weighed by how likely the user is to pick the title, `plausibility.py`), write to `scored_candidates.db`, build top-N response with explanations
 
 ## API Endpoints (prefix: `/api/v1`)
 
@@ -97,6 +104,12 @@ still downloading.
 
 ## Key Design Decisions
 
+- **The IMDb rating is the baseline to beat** — with about 2,000 noisy ratings it is a strong one. Measured without leaks, the lambdarank model that ran until December 2026 ordered held-out ratings worse than the IMDb rating alone. On the newest 215 ratings, the final check, its successor did not beat it either (0.51 against 0.55, `eval/README.md`). Any change to the model goes through `eval.run_eval`, which always shows both.
+- **No column computed from the user's own ratings reaches the model** — each rated title is part of its own director's average, so such columns give the answer away in training and mislead afterwards (one top rating was enough to fill the list with the same director). They remain on `FeatureVector` for explanations and the legacy objectives.
+- **Expected rating and order are two things** — `predicted_score` is what the user would probably give a title. `rank_score` is what the lists are sorted by: it pulls the expected rating towards the user's average for titles they are unlikely ever to pick. Sorting 140,000 titles by expected rating alone puts flukes on top. `ranking.plausible_titles` (500) sets how adventurous the lists are.
+- **A language model's ratings come from a file, never from a call** — the app reads the optional `data/second_opinion.csv` and mixes it into the expected rating (`docs/second_opinion.md`). It is made from the whole rating history, so `eval.run_eval` must never read it.
+- **Anime and animation are different things** — the anime tab holds the titles on the anime list, and Japanese animation that the list misses (about one in eight). Other animation (Coco, Arcane) belongs with films and series, and until December 2026 appeared nowhere.
+
 - **SQLite scored store** — `data/cache/scored_candidates.db` persists LightGBM scores after every `POST /recommendations`. GET endpoints query SQLite instead of holding all candidates in memory — keeps post-pipeline RAM under ~500 MB. Delete to force a rescore on next POST.
 - **Candidate JSON cache** — `data/cache/imdb_candidates.json` avoids reprocessing ~1GB of IMDB TSV files on every run. Delete it to force a rebuild (needed when `CandidateTitle` schema changes).
 - **Lightweight `_state`** — after a pipeline run, `_state` holds only the model, feature names, taste profile, and rated titles (~10 MB total). Large collections (`candidates`, `scored`) are not retained.
@@ -125,7 +138,7 @@ docker compose up --build
 | `TMDB_API_KEY` | `tmdb.py` | Enables TMDB keyword features (`keyword_affinity_score`, `has_known_keywords`, `keyword_overlap_count`). Fetches and caches to `data/cache/tmdb_metadata.json`. Skipped with an info log when absent. |
 | `OMDB_API_KEY` | `omdb.py` | Enables critic score features (`rt_score`, `metacritic_score`, `imdb_rt_gap`, `imdb_metacritic_gap`). Fetches and caches to `data/cache/omdb_scores.json`. Skipped with an info log when absent. |
 
-Both APIs are free-tier. Without keys the model trains and predicts normally — those feature columns default to `0.0`.
+Both APIs are free-tier. Without keys the model trains and predicts normally — those feature columns are `NaN` and the model handles them as missing.
 
 ## Ticket System
 
@@ -226,6 +239,8 @@ A subtask is complete when **all** of the following are true:
 
 - **Candidate cache invalidation** — Delete `data/cache/imdb_candidates.json` after any change that adds or renames fields on `CandidateTitle`. The cache is not self-invalidating; a stale cache will silently use old schema.
 - **Scored store invalidation** — Delete `data/cache/scored_candidates.db` after any change that affects scoring (feature changes, model retrain). It is rebuilt automatically on the next `POST /recommendations`.
+- **Title descriptions and privacy** — `app/data/title_traits.csv.gz` covers every title above a public popularity bar. A description of a rated title below that bar belongs in `data/title_traits_extra.csv.gz`, which is git-ignored: this repository is public and the file would show what was rated.
+- **LightGBM threads** — keep `n_jobs=1` in `_fit_estimator`. With about 2,000 rows more threads only wait for each other: 50 trees took 0.1 s on one thread and 19 s on 16 on a busy machine.
 - **Feature array ordering** — `feature_vector_to_array()` must produce columns in the exact same order for both training and inference. Any new field added to `FeatureVector` must appear in both `features_to_dataframe()` and `feature_vector_to_array()`, and the model must be retrained before predictions are valid.
 - **N806 lint warnings in model.py** — The 5 `N806` warnings (uppercase `X` variable) are intentional ML convention. Do not rename them or add `# noqa` elsewhere to suppress new warnings.
 - **httpx is used synchronously** — The pipeline runs synchronously. Use `httpx.Client` (not `AsyncClient`) for any new HTTP calls in services.

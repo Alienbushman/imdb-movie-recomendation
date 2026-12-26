@@ -125,6 +125,45 @@ curl -X POST -H "X-Operator-Token: $IMDB_OPERATOR_TOKEN" \
 
 Then poll `GET /imdb/api/v1/status` until `pipeline_running` is false.
 
+## After deploying the rating model
+
+The saved model and the stored scores stay in use until a run replaces them. Until then visitors
+see the old scores, possibly with animated films and series that the old code left out. So do this:
+
+1. Keep a copy of `data/taste_model.pkl` and `data/cache/scored_candidates.db`, so that going back
+   leaves no gap.
+2. Copy `title_traits_extra.csv.gz` into the server's `data/` folder, if you have one. It holds
+   descriptions of rated titles that are not in the public table (see `title_traits.md`) and cannot
+   come with the code. The run works without it, with a little less to learn from. The same goes
+   for the optional `second_opinion.csv` (see `second_opinion.md`).
+3. Optional: delete `data/cache/imdb_candidates.json`, if it is still there. It holds the marks of
+   the old anime list reader, which missed about 30 films. Without the file the run rebuilds the
+   catalogue from IMDb's files first, which takes several minutes more.
+4. Start one run that trains the new model. On the page: open it with `?operator`, enter the token
+   and press *Retrain Model*. Or:
+
+   ```bash
+   curl -X POST -H "X-Operator-Token: $IMDB_OPERATOR_TOKEN" \
+     "https://<host>/imdb/api/v1/recommendations/start?retrain=true"
+   ```
+
+   Then poll `GET /imdb/api/v1/status` until `pipeline_running` is false. `pipeline_error` must be
+   null. If the run failed, visitors keep the old lists.
+
+While any run saves its results, the database is locked and visitors read "No scored results
+available". Pick a quiet moment: that takes a minute or two on a Linux disk, and far longer when
+`data/` is a Windows folder mounted into Docker.
+
+### Going back to the version before it
+
+Older code cannot read the new saved model. Its lists answer with an error, and every run that
+does not retrain stops with `ModuleNotFoundError` (`app.services.rating_model`). So put the two
+copies back first and delete `data/cache/leaf_indices.npz`. That is the index behind *Find
+similar*, made with the new model, and it is rebuilt when needed. Then switch the code.
+
+Without the copies, switch the code and start a run with `?retrain=true`. There are no lists until
+it has finished.
+
 ## After deploying the lambdarank truncation fix
 
 A taste model saved before `model.lambdarank_truncation_level` existed was
@@ -134,6 +173,6 @@ at 9.7-10 and nearly everything else on one flat floor under
 Deploying the fix does not rescore anything by itself: visitors keep reading
 the stored scores. Start one forced run (the same command as above). The
 pipeline sees that the saved model predates the fix, logs `Saved taste model
-predates the lambdarank truncation fix`, retrains it and rescores every
-candidate. `retrain=true` does the same. The run is heavy, so it counts against
+was trained for another objective or predates the lambdarank truncation fix`,
+retrains it and rescores every candidate. `retrain=true` does the same. The run is heavy, so it counts against
 the cooldown.

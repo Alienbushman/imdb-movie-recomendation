@@ -144,12 +144,11 @@ def spearman_corr(y_true: Iterable[float], y_pred: Iterable[float]) -> float:
         return 0.0
 
     def _rank(a: np.ndarray) -> np.ndarray:
-        # Average-rank for ties so a constant column produces equal ranks
-        # (and therefore zero variance — caught by the unique-check above).
-        order = a.argsort()
-        ranks = np.empty_like(order, dtype=float)
-        ranks[order] = np.arange(len(a))
-        return ranks
+        # Tied values share the average of their ranks. Ratings are whole numbers, so
+        # nearly every one is tied: ranking them by position made the result depend on
+        # the order of the rows.
+        _, group, size = np.unique(a, return_inverse=True, return_counts=True)
+        return (np.cumsum(size) - (size + 1) / 2.0)[group]
 
     rt = _rank(t)
     rp = _rank(p)

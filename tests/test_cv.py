@@ -185,11 +185,10 @@ class TestCrossValidateInternal:
     ):
         X = _make_df(n)
         y = np.arange(n, dtype=float) + 1
-        w = np.ones(n)
         titles = _make_titles(n)
         call_count = [0]
 
-        def _fake_fit(Xtr, ytr, wtr, *, objective, params):
+        def _fake_fit(Xtr, ytr, wtr, rated_in=None, *, objective, params):
             call_count[0] += 1
             if raise_on_fold is not None and call_count[0] == raise_on_fold:
                 raise RuntimeError("Simulated fold failure")
@@ -199,7 +198,6 @@ class TestCrossValidateInternal:
             result = _cross_validate(
                 X_all=X,
                 y_all=y,
-                w_all=w,
                 X_extra=pd.DataFrame(columns=X.columns),
                 y_extra=np.array([], dtype=float),
                 w_extra=np.array([], dtype=float),
@@ -248,13 +246,11 @@ class TestCrossValidateInternal:
     def test_all_folds_fail_returns_empty(self):
         X = _make_df(20)
         y = np.ones(20)
-        w = np.ones(20)
         titles = _make_titles(20)
         with patch("app.services.model._fit_estimator", side_effect=RuntimeError("boom")):
             result = _cross_validate(
                 X_all=X,
                 y_all=y,
-                w_all=w,
                 X_extra=pd.DataFrame(columns=X.columns),
                 y_extra=np.array([], dtype=float),
                 w_extra=np.array([], dtype=float),
@@ -274,11 +270,10 @@ class TestCrossValidateInternal:
         X = _make_df(n)
         X_extra = _make_df(n_extra)
         y = np.ones(n)
-        w = np.ones(n)
         titles = _make_titles(n)
         train_sizes: list[int] = []
 
-        def _fake_fit(Xtr, ytr, wtr, *, objective, params):
+        def _fake_fit(Xtr, ytr, wtr, rated_in=None, *, objective, params):
             train_sizes.append(len(Xtr))
             return _make_mock_model()
 
@@ -286,7 +281,6 @@ class TestCrossValidateInternal:
             _cross_validate(
                 X_all=X,
                 y_all=y,
-                w_all=w,
                 X_extra=X_extra,
                 y_extra=np.ones(n_extra) * 2.0,
                 w_extra=np.ones(n_extra) * 0.3,
@@ -312,12 +306,10 @@ class TestCrossValidateInternal:
         """When n=1 no folds can be formed → empty result."""
         X = _make_df(1)
         y = np.array([7.0])
-        w = np.array([1.0])
         titles = _make_titles(1)
         result = _cross_validate(
             X_all=X,
             y_all=y,
-            w_all=w,
             X_extra=pd.DataFrame(columns=X.columns),
             y_extra=np.array([], dtype=float),
             w_extra=np.array([], dtype=float),
@@ -377,6 +369,24 @@ class TestCrossValidatePublic:
         ):
             result = cross_validate(titles, n_folds=3)
         assert isinstance(result, dict)
+
+    def test_recency_weights_count_back_from_each_folds_own_newest_rating(self):
+        """Counted from the newest rating of all, early folds learned from next to nothing."""
+        newest = []
+
+        def _fake_fit(Xtr, ytr, wtr, rated_in=None, *, objective, params):
+            newest.append(wtr.max())
+            return _make_mock_model()
+
+        with (
+            patch(
+                "app.services.model.get_settings",
+                return_value=_mock_settings(decay_enabled=True),
+            ),
+            patch("app.services.model._fit_estimator", side_effect=_fake_fit),
+        ):
+            cross_validate(_make_titles(120), n_folds=3)
+        assert newest == [1.0, 1.0, 1.0]
 
     def test_mean_ndcg_is_non_negative(self):
         titles = _make_titles(20)

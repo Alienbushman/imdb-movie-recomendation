@@ -29,7 +29,7 @@ from app.services.ingest import (
 from app.services.model import (
     load_model_bundle,
     load_taste_model,
-    taste_model_predates_truncation_fix,
+    taste_model_needs_retraining,
     train_taste_model,
 )
 from app.services.recommend import build_recommendations
@@ -317,10 +317,10 @@ def _execute_pipeline(
     logger.info("Step 3/4: Preparing taste model (retrain=%s)", retrain)
     t0 = time.perf_counter()
     loaded = None if retrain else load_taste_model()
-    if loaded is not None and taste_model_predates_truncation_fix(load_model_bundle()):
+    if loaded is not None and taste_model_needs_retraining(load_model_bundle()):
         logger.warning(
-            "Saved taste model predates the lambdarank truncation fix (it scores almost "
-            "every candidate on one flat floor): retraining instead of reusing it"
+            "Saved taste model was trained for another objective or predates the lambdarank "
+            "truncation fix: retraining instead of reusing it"
         )
         loaded = None
     if loaded is not None:
@@ -537,25 +537,22 @@ def get_recommendations_from_db(
     movie_types = movie_cfg.title_types if movie_cfg else ["movie", "tvMovie"]
     series_types = series_cfg.title_types if series_cfg else ["tvSeries", "tvMiniSeries"]
 
-    def _without_animation(f: RecommendationFilters | None) -> RecommendationFilters:
-        """Return filters with Animation excluded (movies and series must not be anime)."""
-        if f is None:
-            return RecommendationFilters(exclude_genres=["Animation"])
-        excl = list(set(f.exclude_genres or []) | {"Animation"})
-        return f.model_copy(update={"exclude_genres": excl})
-
+    # Movies and series leave out anime, which has its own list. They used to leave out the
+    # genre Animation, so Coco or Arcane appeared in no list at all.
     movies_raw = query_candidates(
-        filters=_without_animation(filters),
+        filters=filters,
         title_types=movie_types,
         anime_only=False,
+        exclude_anime=True,
         top_n=top_n_movies,
         dismissed_ids=all_excluded,
         min_score=min_score,
     )
     series_raw = query_candidates(
-        filters=_without_animation(filters),
+        filters=filters,
         title_types=series_types,
         anime_only=False,
+        exclude_anime=True,
         top_n=top_n_series,
         dismissed_ids=all_excluded,
         min_score=min_score,
@@ -597,6 +594,7 @@ def get_recommendations_from_db(
                     year=candidate.year,
                     genres=candidate.genres,
                     predicted_score=round(score, 2),
+                    rank_score=candidate.rank_score,
                     imdb_rating=candidate.imdb_rating,
                     explanation=_explain_prediction(
                         fv,
