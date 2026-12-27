@@ -118,6 +118,7 @@ still downloading.
 - **Lightweight `_state`** — after a pipeline run, `_state` holds only the model, feature names, taste profile, and rated titles (~10 MB total). Large collections (`candidates`, `scored`) are not retained.
 - **Runtime filters** — scalar filters applied in SQL; genre filters applied in Python on the small result set.
 - **Dismissed IDs** — excluded at query time in `scored_store.query_candidates()` so dismissals take effect immediately without a re-run.
+- **Everyone may train, nobody can put other ratings in place** — the owner wants no operator token (decided on 2026-12-27), so `access.open_to_everyone` in `config.yaml` is true and every route works without one. The app still keeps one person's ratings, so `check_whose_ratings` (`ingest.py`) refuses a list unless at least half of the kept ratings are in it with the same score. The refusal must not say how many matched: that would give away single ratings. With `false` the token gate is back (`docs/operator.md`). Tests of the gate set it to `False` themselves.
 - **Watchlist acquisition** — Three supported paths: IMDB URL (server-side HTTP fetch to the user's public export endpoint), CSV upload (multipart POST), or pre-placed local file. The URL fetch saves the result to `data/watchlist.csv` so subsequent runs without a URL still work.
 
 ## Development

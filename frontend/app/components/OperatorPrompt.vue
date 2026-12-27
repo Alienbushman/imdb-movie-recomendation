@@ -1,10 +1,11 @@
 <script setup lang="ts">
 // Operator unlock. Visiting any page with ?operator shows a small token prompt;
 // the token is checked with GET /operator/check before it is kept. Client-only
-// (operator.ready is set after mount), so SSR never renders any of this.
+// (operator.ready is set after mount), so SSR never renders any of this. Where the
+// deployment is open to everyone there is nothing to unlock, and nothing to show.
 const route = useRoute()
 const operator = useOperator()
-const { isOperator, ready, checking, message, enabled } = operator
+const { isOperator, openToEveryone, ready, checking, message, enabled } = operator
 
 const input = ref('')
 const wantsPrompt = computed(() => 'operator' in route.query)
@@ -24,7 +25,7 @@ function dismissMessage() {
 </script>
 
 <template>
-  <template v-if="ready">
+  <template v-if="ready && !openToEveryone">
     <!-- Unlocked: say so, and offer to lock again -->
     <div v-if="isOperator" data-e2e="operator-status" class="d-flex align-center ga-2 px-4 pt-3">
       <v-chip color="warning" variant="tonal" size="small" prepend-icon="mdi-shield-key">

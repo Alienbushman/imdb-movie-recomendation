@@ -14,8 +14,9 @@ You have three options (choose one):
 - **CSV upload**: Export your ratings from IMDB and send the file to `POST /upload-watchlist`
 - **Manual placement**: Download the CSV from [IMDB ratings export](https://www.imdb.com/list/ratings/export) and place it at `data/watchlist.csv`
 
-The first two need the operator token (step 3). The bundled frontend sends it
-only in operator mode (see step 5); every other visitor gets the read-only view.
+The first two work for everyone who can open the app, unless you set an operator
+token (step 3). The app keeps one person's ratings: once it has some, it refuses
+another person's.
 
 ### 2. Build and start
 
@@ -28,13 +29,14 @@ docker compose up --build
 | API (Swagger docs) | http://localhost:8562/docs |
 | Frontend | http://localhost:9137 |
 
-### 3. Set an operator token
+### 3. Decide who may change things
 
-Everything that changes state or starts work (downloads, pipeline runs, uploads,
-dismiss / watchlist / feedback) needs the operator token, and so does
-`GET /api/v1/operator/check`, which only validates it; every other read stays public.
-Without a token of at least 24 characters those routes answer 403. Generate one
-and give it to the API process:
+As shipped, everyone who can open the app may start runs, upload ratings and
+change the lists. To keep that to yourself, set `open_to_everyone: false` in
+`config.yaml`. Then everything that changes state or starts work (downloads,
+pipeline runs, uploads, dismiss / watchlist / feedback) needs an operator token,
+and everybody else gets a read-only view. Without a token of at least 24
+characters those routes answer 403. Generate one and give it to the API process:
 
 ```bash
 export IMDB_OPERATOR_TOKEN="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
@@ -43,13 +45,15 @@ export IMDB_OPERATOR_TOKEN="$(python -c 'import secrets; print(secrets.token_url
 The bundled `docker-compose.yml` does not pass it through yet; add
 `IMDB_OPERATOR_TOKEN` to the `api` service's `environment` (for example in a
 `docker-compose.override.yml`). Send it as `X-Operator-Token: <token>` or
-`Authorization: Bearer <token>`. The full contract (status codes, the retrain
-cooldown, `GET /api/v1/operator/check`) is in [docs/operator.md](docs/operator.md).
+`Authorization: Bearer <token>`. In the bundled frontend, open the page with
+`?operator` and paste it: the frontend keeps it in the browser's localStorage
+until you press Lock. What either setting means in full (status codes, the
+retrain cooldown) is in [docs/operator.md](docs/operator.md).
 
 ### 4. Download IMDB datasets (first time only)
 
 ```bash
-curl -X POST -H "X-Operator-Token: $IMDB_OPERATOR_TOKEN" http://localhost:8562/api/v1/download-datasets
+curl -X POST http://localhost:8562/api/v1/download-datasets
 ```
 
 This fetches ~1 GB of IMDB bulk data into `data/datasets/` on your host (mounted as a volume, so it persists across container restarts). Includes title metadata, ratings, cast/crew, and person names.
@@ -57,16 +61,14 @@ This fetches ~1 GB of IMDB bulk data into `data/datasets/` on your host (mounted
 ### 5. Generate recommendations
 
 ```bash
-curl -X POST -H "X-Operator-Token: $IMDB_OPERATOR_TOKEN" http://localhost:8562/api/v1/recommendations
+curl -X POST http://localhost:8562/api/v1/recommendations
 ```
 
-Or use the bundled frontend at http://localhost:9137 in operator mode: open it
-with `?operator`, paste the token, and Generate, Retrain and Data Source appear.
-It unlocks only when `GET /api/v1/operator/check` answers 204 for that token and
-`/status` reports `operator_enabled: true`, and it keeps the token in the
-browser's localStorage until you press Lock. Without operator mode it is
-read-only and never starts a run.
-[docs/operator.md](docs/operator.md) is the contract a client has to follow.
+Or use the bundled frontend at http://localhost:9137: *Generate*, *Retrain Model*
+and *Data Source* are at the top.
+
+If you set an operator token, add `-H "X-Operator-Token: $IMDB_OPERATOR_TOKEN"` to
+both commands, and unlock the frontend with `?operator` as in step 3.
 
 ---
 
@@ -96,20 +98,21 @@ npm run dev
 
 The frontend dev server runs on http://localhost:3000 and proxies API requests to `localhost:8562`.
 
-Then follow steps 3 to 5 above to set the operator token, download datasets and generate recommendations.
+Then follow steps 4 and 5 above to download datasets and generate recommendations.
 
 ---
 
 ## API reference
 
 Interactive docs (Swagger UI) are at `/docs`. ReDoc is at `/redoc`. Routes marked
-*operator* need the operator token (see [docs/operator.md](docs/operator.md)).
+*operator* need the operator token where `open_to_everyone` is `false` in
+`config.yaml` (see [docs/operator.md](docs/operator.md)).
 
 | Method | Endpoint | Tag | Description |
 |--------|----------|-----|-------------|
 | GET | `/health` | Setup | Health check |
 | POST | `/api/v1/download-datasets` | Setup | *operator* — Download IMDB dataset files (~1 GB, run once) |
-| GET | `/api/v1/status` | Setup | Pipeline state: titles loaded, model trained, last run, `operator_enabled` |
+| GET | `/api/v1/status` | Setup | Pipeline state: titles loaded, model trained, last run, `open_to_everyone`, `operator_enabled` |
 | GET | `/api/v1/operator/check` | Setup | *operator* — 204 if the token is valid, 401 if not, 403 if disabled |
 | POST | `/api/v1/recommendations` | Recommendations | *operator* — Run full pipeline, return all categories |
 | POST | `/api/v1/recommendations?retrain=true` | Recommendations | *operator* — Force-retrain the taste model (cooldown: 429 + `Retry-After`) |

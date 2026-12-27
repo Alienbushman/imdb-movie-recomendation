@@ -1,10 +1,10 @@
 """Operator gate for the API's mutating and expensive routes.
 
-The API is a single-owner tool published on a public website: every visitor
-reads the same recommendations, and anything that writes state (feedback,
-dismissals, the saved watchlist, the ratings CSV) or starts heavy work
-(dataset downloads, pipeline runs, retrains) belongs to the owner alone.
-Those routes depend on ``require_operator``.
+The routes that write state (feedback, dismissals, the saved watchlist, the
+ratings CSV) or start heavy work (dataset downloads, pipeline runs, retrains)
+depend on ``require_operator``. ``access.open_to_everyone`` in config.yaml
+decides what that means: when it is true, everyone may use them and no token is
+needed. When it is false or missing, they belong to the operator alone, as follows.
 
 The gate fails closed. ``IMDB_OPERATOR_TOKEN`` is read from the environment on
 every request rather than through the cached ``Settings``. When it is unset,
@@ -27,6 +27,8 @@ from typing import Annotated
 
 from fastapi import Depends, HTTPException, status
 from fastapi.security import APIKeyHeader, HTTPAuthorizationCredentials, HTTPBearer
+
+from app.core.config import get_settings
 
 OPERATOR_TOKEN_ENV = "IMDB_OPERATOR_TOKEN"
 OPERATOR_TOKEN_HEADER = "X-Operator-Token"
@@ -57,6 +59,11 @@ def _configured_token() -> str | None:
     return token if len(token) >= MIN_OPERATOR_TOKEN_LENGTH else None
 
 
+def open_to_everyone() -> bool:
+    """Whether this deployment lets everyone start runs and change things, without a token."""
+    return get_settings().access.open_to_everyone
+
+
 def operator_enabled() -> bool:
     """Whether a usable operator token is configured. Says nothing about the token."""
     return _configured_token() is not None
@@ -64,6 +71,8 @@ def operator_enabled() -> bool:
 
 def operator_gate_state() -> str:
     """One line for the startup log explaining whether the gate is open."""
+    if open_to_everyone():
+        return "open to everyone, no operator token needed (access.open_to_everyone in config.yaml)"
     raw = os.environ.get(OPERATOR_TOKEN_ENV, "").strip()
     if not raw:
         return f"operator actions disabled: {OPERATOR_TOKEN_ENV} is not set"
@@ -88,10 +97,13 @@ def require_operator(
 ) -> None:
     """FastAPI dependency: let the request through only with the operator token.
 
-    403 when operator actions are disabled on this deployment, even if a token
-    is sent; 401 (with ``WWW-Authenticate: Bearer``) when they are enabled and
-    neither header carries the configured token.
+    Lets everyone through where the deployment is open to everyone. Otherwise 403
+    when operator actions are disabled on this deployment, even if a token is sent;
+    401 (with ``WWW-Authenticate: Bearer``) when they are enabled and neither header
+    carries the configured token.
     """
+    if open_to_everyone():
+        return
     expected = _configured_token()
     if expected is None:
         raise HTTPException(

@@ -1,3 +1,10 @@
+access:
+  # Who may start runs, upload ratings and change the lists (docs/operator.md)
+  # true: everyone, without a token. The app keeps one person's ratings, so another
+  #       person's are refused.
+  # false: only the operator, with the token in IMDB_OPERATOR_TOKEN
+  open_to_everyone: true
+
 imdb_datasets:
   # IMDB bulk dataset files (downloaded to data/datasets/)
   title_basics: "data/datasets/title.basics.tsv.gz"

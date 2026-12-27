@@ -8,6 +8,13 @@ from pydantic_settings import BaseSettings
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 
 
+class AccessConfig(BaseModel):
+    """Who may start runs, upload ratings and change the lists (docs/operator.md)."""
+
+    # Closed when config.yaml does not say: a deployment is opened on purpose or not at all.
+    open_to_everyone: bool = False
+
+
 class ImdbDatasetsConfig(BaseModel):
     title_basics: str = "data/datasets/title.basics.tsv.gz"
     title_ratings: str = "data/datasets/title.ratings.tsv.gz"
@@ -177,6 +184,7 @@ class DataConfig(BaseModel):
 
 
 class Settings(BaseSettings):
+    access: AccessConfig = AccessConfig()
     imdb_datasets: ImdbDatasetsConfig = ImdbDatasetsConfig()
     model: ModelConfig = ModelConfig()
     similarity: SimilarityConfig = SimilarityConfig()

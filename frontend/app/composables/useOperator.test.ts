@@ -122,6 +122,16 @@ describe('useOperator', () => {
     expect(calls.filter(c => c.url.endsWith('/status'))).toHaveLength(1)
   })
 
+  it('needs no token where the deployment is open to everyone', async () => {
+    answer = () => ({ operator_enabled: true, open_to_everyone: true })
+    const op = useOperator()
+    await op.fetchStatus()
+    expect(op.isOperator.value).toBe(false) // not before mount: SSR renders the read-only view
+    op.init()
+    expect(op.isOperator.value).toBe(true)
+    expect(op.authHeaders()).toEqual({})
+  })
+
   it('shares one /status request between concurrent callers', async () => {
     let release!: (v: unknown) => void
     answer = () => new Promise((resolve) => { release = resolve })
@@ -185,6 +195,27 @@ describe('useApi operator gate', () => {
     expect(err.operatorMessage).toMatch(/token was rejected/)
     expect(op.isOperator.value).toBe(false)
     expect(window.localStorage.getItem('imdb-operator-token')).toBeNull()
+  })
+
+  it('where the deployment is open to everyone, writes go out without a token', async () => {
+    answer = () => ({ open_to_everyone: true })
+    const op = useOperator()
+    op.init()
+    await op.fetchStatus()
+    calls.length = 0
+    const api = useApi()
+    await api.startRecommendations(undefined, true)
+    await api.uploadWatchlist(new File(['x'], 'ratings.csv'))
+    await api.dismissTitle('tt1')
+    expect(calls.map(c => [c.method, c.headers['X-Operator-Token'] ?? null])).toEqual([
+      ['POST', null],
+      ['POST', null],
+      ['POST', null],
+    ])
+    // Closed in the meantime: the API asks for a token, and the controls go.
+    answer = () => { throw httpError(401) }
+    await api.dismissTitle('tt2').catch(() => {})
+    expect(op.isOperator.value).toBe(false)
   })
 
   it('a 429 carries the Retry-After wait', async () => {

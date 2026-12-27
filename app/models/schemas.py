@@ -457,6 +457,13 @@ class PipelineStatus(BaseModel):
             "is configured). Says nothing about the token itself."
         ),
     )
+    open_to_everyone: bool = Field(
+        default=False,
+        description=(
+            "Whether everyone may start runs, upload ratings and change the lists here, "
+            "without an operator token."
+        ),
+    )
 
 
 class DatasetDownloadResponse(BaseModel):

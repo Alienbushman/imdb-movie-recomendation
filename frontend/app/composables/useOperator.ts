@@ -1,14 +1,14 @@
 import { computed } from 'vue'
 import type { PipelineStatus } from '../types'
 
-// Operator mode. The site is public: visitors read the owner's recommendations,
-// and only the operator may start runs or change anything (the API gates every
-// non-GET route except POST /recommendations/filter, see docs/operator.md).
+// Who may start runs and change things from this page (`isOperator`). The API decides
+// it for every non-GET route except POST /recommendations/filter, see docs/operator.md.
 //
-// The token is kept in localStorage and trusted only once GET /operator/check
-// has answered 204 for it AND GET /status says operator_enabled === true (a
-// backend that predates the gate has no such field: treated as disabled).
-// Everything here is client-only: SSR and hydration always render the visitor view.
+// Where GET /status says open_to_everyone, everybody may, and no token is involved.
+// Otherwise only the operator: the token is kept in localStorage and trusted only once
+// GET /operator/check has answered 204 for it AND GET /status says operator_enabled ===
+// true (a backend that predates the gate has no such field: treated as disabled).
+// Everything here is client-only: SSR and hydration always render the read-only view.
 
 export const OPERATOR_HEADER = 'X-Operator-Token'
 const STORAGE_KEY = 'imdb-operator-token'
@@ -39,14 +39,17 @@ export function useOperator() {
   const verified = useState<boolean>('operator-verified', () => false)
   // null = not known yet; false also covers a backend without operator_enabled
   const enabled = useState<boolean | null>('operator-enabled', () => null)
+  const openToEveryone = useState<boolean>('operator-open-to-everyone', () => false)
   const ready = useState<boolean>('operator-ready', () => false)
   const checking = useState<boolean>('operator-checking', () => false)
   const message = useState<string | null>('operator-message', () => null)
 
-  const isOperator = computed(() => ready.value && enabled.value === true && verified.value && !!token.value)
+  const unlocked = computed(() => enabled.value === true && verified.value && !!token.value)
+  const isOperator = computed(() => ready.value && (openToEveryone.value || unlocked.value))
 
   function recordStatus(status: Partial<PipelineStatus> | null | undefined) {
     enabled.value = status?.operator_enabled === true
+    openToEveryone.value = status?.open_to_everyone === true
   }
 
   function fetchStatus(): Promise<PipelineStatus> {
@@ -133,8 +136,10 @@ export function useOperator() {
     message.value = null
   }
 
-  // A gated call answered 401 (token rotated or wrong) or 403 (gate disabled).
+  // A gated call answered 401 (token rotated or wrong) or 403 (gate disabled). Either way
+  // the deployment is not open to everyone, or not any more.
   function onRejected(status: number) {
+    openToEveryone.value = false
     if (status === 401) {
       forget()
       message.value = 'The operator token was rejected: unlock again with ?operator'
@@ -153,6 +158,7 @@ export function useOperator() {
     token,
     verified,
     enabled,
+    openToEveryone,
     ready,
     checking,
     message,

@@ -19,6 +19,7 @@ from app.models.schemas import RatedTitle
 @pytest.fixture(autouse=True)
 def isolated(tmp_path, monkeypatch):
     settings = get_settings()
+    monkeypatch.setattr(settings.access, "open_to_everyone", False)  # the operator uploads
     monkeypatch.setattr(settings.data, "cache_dir", str(tmp_path / "cache"))
     monkeypatch.setattr(settings.data, "watchlist_path", str(tmp_path / "watchlist.csv"))
     for key in ("model", "feature_names", "taste_profile", "mae", "titles", "seen_ids"):

@@ -277,6 +277,8 @@ export interface PipelineStatus {
   pipeline_started_at: string | null
   /** Whether operator actions are enabled on this deployment; absent on backends that predate the gate */
   operator_enabled?: boolean
+  /** Whether everyone may start runs and change things here, without an operator token */
+  open_to_everyone?: boolean
 }
 
 /** Shared interface for items displayed in RecommendationCard */

@@ -16,8 +16,9 @@ const emit = defineEmits<{
 
 const recommendations = useRecommendationsStore()
 const { savedImdbUrl } = storeToRefs(recommendations)
-// Every control here starts a run or changes the data: operator only.
-const { isOperator } = useOperator()
+// Every control here starts a run or changes the data: operator only, or everyone where the
+// deployment is open. There, the API refuses ratings that are not the ones it already keeps.
+const { isOperator, openToEveryone } = useOperator()
 
 // Bind the URL input to the persisted store value so the field stays populated
 // across refreshes and after partial/failed scrapes.
@@ -112,6 +113,9 @@ function handleCsvUpload(files: File | File[] | null) {
           density="compact"
           @update:model-value="handleCsvUpload"
         />
+        <div v-if="openToEveryone" data-e2e="one-person-note" class="text-caption text-medium-emphasis mt-3">
+          This site keeps the ratings of one person, so a list from somebody else is refused.
+        </div>
       </v-card>
     </div>
   </v-expand-transition>

@@ -62,7 +62,8 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
-# Every route that writes state or starts heavy work depends on require_operator
+# Every route that writes state or starts heavy work depends on require_operator,
+# which lets everyone through where access.open_to_everyone is true
 # (see app/core/auth.py and docs/operator.md). POST /recommendations/filter is the
 # one non-GET route left public: it is the visitors' read path and only queries
 # the scored DB.
@@ -157,7 +158,8 @@ def get_status():
     Useful for checking whether the model has been trained and how many
     candidates are loaded, without triggering a full pipeline run.
     `last_run` is `null` if the pipeline has not been run since the server started.
-    `operator_enabled` says whether operator actions are enabled on this deployment.
+    `operator_enabled` says whether operator actions are enabled on this deployment,
+    `open_to_everyone` whether they need no operator at all.
     """
     return get_pipeline_status()
 
@@ -179,7 +181,7 @@ def operator_check() -> Response:
     `Authorization: Bearer <token>`. Changes nothing.
 
     204 when it is valid, 401 when it is missing or wrong, 403 when operator
-    actions are disabled on this deployment.
+    actions are disabled on this deployment. Always 204 where everyone may act.
     """
     return Response(status_code=204, headers={"Cache-Control": "no-store"})
 
@@ -539,9 +541,9 @@ def generate_recommendations(
     The `model_accuracy` field shows the Mean Absolute Error on a held-out test set
     (only present when `retrain=true` or on first run).
 
-    Operator only. Answers 409 at once while another run (sync or async) is in
-    progress, and 429 with `Retry-After` for a `retrain`, `force` or `imdb_url`
-    run inside the `IMDB_RETRAIN_COOLDOWN_S` cooldown.
+    Operator only, unless the deployment is open to everyone. Answers 409 at once
+    while another run (sync or async) is in progress, and 429 with `Retry-After` for
+    a `retrain`, `force` or `imdb_url` run inside the `IMDB_RETRAIN_COOLDOWN_S` cooldown.
     """
     logger.info(
         "POST /recommendations — retrain=%s imdb_url=%s filters=%s",
@@ -617,9 +619,9 @@ def start_recommendations(
     ``pipeline_step_label`` fields. Once ``pipeline_running`` flips back to
     false, call ``POST /recommendations/filter`` to fetch the scored results.
 
-    Operator only. 409 while another run (sync or async) is in progress; 429 with
-    ``Retry-After`` for a ``retrain``, ``force`` or ``imdb_url`` run inside the
-    ``IMDB_RETRAIN_COOLDOWN_S`` cooldown.
+    Operator only, unless the deployment is open to everyone. 409 while another run
+    (sync or async) is in progress; 429 with ``Retry-After`` for a ``retrain``,
+    ``force`` or ``imdb_url`` run inside the ``IMDB_RETRAIN_COOLDOWN_S`` cooldown.
     """
     logger.info(
         "POST /recommendations/start — retrain=%s imdb_url=%s",
@@ -760,7 +762,12 @@ def get_anime_recommendations(filters: FilterDeps):
     responses={
         200: {"description": "Watchlist uploaded and saved successfully."},
         400: {"description": "File is not a .csv file."},
-        422: {"description": "File does not look like an IMDB ratings export."},
+        422: {
+            "description": (
+                "File does not look like an IMDB ratings export, or, where everyone may "
+                "upload, holds another person's ratings."
+            )
+        },
         **_OPERATOR_RESPONSES,
     },
 )
@@ -774,6 +781,9 @@ async def upload_watchlist(file: UploadFile = File(...)) -> dict:
     run **Retrain** (or a forced run) to train on the uploaded data.
 
     Use this as a fallback when the URL-based fetch is unavailable (e.g. private ratings).
+
+    Where everyone may upload, a file is taken only if at least half of the ratings kept
+    here are in it: the app keeps one person's, and another person's would replace them.
     """
     if not file.filename or not file.filename.endswith(".csv"):
         raise HTTPException(status_code=400, detail="File must be a .csv file.")
@@ -793,20 +803,30 @@ async def upload_watchlist(file: UploadFile = File(...)) -> dict:
     import csv
     import io
 
-    from app.services.ingest import load_seen_ledger, merge_seen_ledger
+    from app.services.ingest import (
+        ForeignRatingsError,
+        check_whose_ratings,
+        load_seen_ledger,
+        merge_seen_ledger,
+    )
     from app.services.pipeline import _previous_rated_ids
 
-    # Only the IDs of rows that carry a rating, which is what load_watchlist
+    # Only the rows that carry a rating, which is what load_watchlist
     # counts as rated: an IMDB watchlist or list export has the same columns
     # with "Your Rating" blank, and the ledger never forgets what it is given.
     # Reading just these two columns keeps a file the pipeline can partly use
     # from turning into a 422.
-    uploaded_ids = set()
+    ratings: dict[str, int] = {}
     for row in csv.DictReader(io.StringIO(text.lstrip("\ufeff"))):
         const = (row.get("Const") or "").strip()
         rating = (row.get("Your Rating") or "").strip()
         if re.fullmatch(r"tt\d+", const) and rating.isdigit() and 1 <= int(rating) <= 10:
-            uploaded_ids.add(const)
+            ratings[const] = int(rating)
+
+    try:
+        check_whose_ratings(ratings)
+    except ForeignRatingsError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
 
     settings = get_settings()
     watchlist_path = PROJECT_ROOT / settings.data.watchlist_path
@@ -814,7 +834,7 @@ async def upload_watchlist(file: UploadFile = File(...)) -> dict:
     watchlist_path.write_text(text, encoding="utf-8")
 
     before = load_seen_ledger()
-    after = merge_seen_ledger(uploaded_ids, seed=_previous_rated_ids())
+    after = merge_seen_ledger(set(ratings), seed=_previous_rated_ids())
     logger.info(
         "POST /upload-watchlist — saved %s to %s; seen-ID ledger %d -> %d",
         file.filename,
@@ -825,7 +845,7 @@ async def upload_watchlist(file: UploadFile = File(...)) -> dict:
     return {
         "message": "Watchlist uploaded successfully.",
         "filename": file.filename,
-        "rated_titles": len(uploaded_ids),
+        "rated_titles": len(ratings),
         "newly_excluded": len(after - before),
     }
 

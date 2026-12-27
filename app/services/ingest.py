@@ -112,6 +112,50 @@ def get_seen_imdb_ids(titles: list[RatedTitle]) -> set[str]:
     return {t.imdb_id for t in titles}
 
 
+# The app keeps one set of ratings. Where everyone may bring some (access.open_to_everyone), another
+# person's must not replace them: the lists would become that person's, and that person's titles
+# would stay in the ledger below, hidden from the first one's lists for good. Ratings count as the
+# same person's when at least half of those kept here are among them, title and score alike. That
+# holds for every complete export, and for a fetch from IMDB, which sees the newest 2250. A
+# stranger gives the same score to about one title in five, even after rating all of these.
+_SAME_PERSON_SHARE = 0.5
+
+
+class ForeignRatingsError(ValueError):
+    """Ratings that are not from the person whose ratings the app keeps."""
+
+
+def _kept_ratings() -> dict[str, int]:
+    """What an import would replace: the ratings in place or, without a file, the last run's."""
+    from app.services.scored_store import load_rated_titles
+
+    try:
+        titles = load_watchlist()
+    except (OSError, ValueError):  # no file, or one that nobody can read
+        titles = []
+    return {t.imdb_id: t.user_rating for t in titles or load_rated_titles()}
+
+
+def check_whose_ratings(imported: dict[str, int]) -> None:
+    """Raise ForeignRatingsError for another person's ratings, where everyone may bring some.
+
+    With nothing kept yet, any ratings are welcome: they decide whose app this is. Behind the
+    operator token there is no check either, because the operator may switch to other ratings.
+    """
+    if not get_settings().access.open_to_everyone:
+        return
+    kept = _kept_ratings()
+    same = sum(imported.get(imdb_id) == score for imdb_id, score in kept.items())
+    if same < _SAME_PERSON_SHARE * len(kept):
+        # The numbers go to the log alone. In the answer they would tell whoever sends a list with
+        # a single rating in it whether the owner gave that title the same score.
+        logger.warning("Refused a list with %d of the %d ratings kept here", same, len(kept))
+        raise ForeignRatingsError(
+            "Most of the ratings kept here are missing from this list, so it looks like another "
+            "person's. This site keeps the ratings of one person: nothing was changed."
+        )
+
+
 # The seen-ID ledger: every IMDB ID that has ever appeared in a ratings import,
 # kept in data/cache/seen_ids.json and only ever added to.
 #

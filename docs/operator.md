@@ -1,9 +1,39 @@
-# Operator contract
+# Who may change things: everyone, or one operator
 
-The API serves one owner's recommendations on a public website. Visitors read
-them; only the operator may change anything or start work. This page is the
-contract for whoever deploys the API and for clients that drive it (the
-imdb-web frontend reads it).
+The API serves one person's recommendations on a public website.
+`access.open_to_everyone` in `config.yaml` says who may start runs, upload
+ratings and change the lists:
+
+- `true`, as shipped: everyone. No token is involved.
+- `false`, or no such setting: only the operator, who has a token. Everyone else
+  can only read.
+
+`config.yaml` is part of the Docker image, so a change arrives with the next
+deployment. This page is for whoever deploys the API and for clients that drive
+it (the imdb-web frontend follows it).
+
+## Open to everyone
+
+Whoever opens the site may train the model, upload ratings, hide and save titles
+and give thumbs, and everybody sees the result. What that means:
+
+- **The ratings stay one person's.** The app keeps one set of ratings, so another
+  person's would replace it and the lists with it. A list, uploaded or fetched
+  from an IMDb address, is taken only if at least half of the ratings kept here
+  are in it, with the same score (`check_whose_ratings` in
+  `app/services/ingest.py`). Otherwise nothing changes: the upload answers 422,
+  and a run that fetched the list ends with the reason in `pipeline_error`. As
+  long as the app has no ratings, it takes the first list it gets.
+- **To hand the app to another person,** start it with an empty `data/` folder.
+  Only `data/datasets/` can stay.
+- **Anybody can keep the server busy.** A training run takes up to 20 minutes and
+  4.7 GB of memory. There is one run at a time, and the cooldown between heavy
+  runs (see below) counts for everybody together.
+- **Hidden titles are hidden for everybody,** and like thumbs they count a little
+  in the next training (`dismissal_weight` and `feedback_weight` in
+  `config.yaml`).
+
+Everything from here to *Pipeline runs* is about a deployment with an operator.
 
 ## Settings
 
@@ -66,6 +96,7 @@ Plus `GET /api/v1/operator/check`, which only validates the token.
 | 204 | `GET /api/v1/operator/check` with a valid token | Store the token; show operator controls. |
 | 401 | Gate enabled, token missing or wrong (`WWW-Authenticate: Bearer`) | Ask for the token again. |
 | 403 | Operator actions are disabled on this deployment | Hide operator controls; no token will help. |
+| 422 | An upload that is no IMDb ratings export or, where everyone may upload, holds another person's ratings | Show the `detail`. |
 | 409 | A pipeline run (sync or async) is already in progress; or, on a read route, nothing has been generated yet | Poll `GET /api/v1/status` until `pipeline_running` is false; for reads, show "not generated yet". |
 | 429 | A heavy run inside the cooldown; `Retry-After: <seconds>` (an integer, at least 1) | Wait `Retry-After` seconds before retrying. |
 
@@ -78,11 +109,15 @@ Changes nothing. **204** with an empty body (and `Cache-Control: no-store`) when
 the token is valid, **401** when it is missing or wrong, **403** when operator
 actions are disabled. Use it to validate a token before storing it.
 
-## `operator_enabled` in `GET /api/v1/status`
+## `open_to_everyone` and `operator_enabled` in `GET /api/v1/status`
 
-`GET /api/v1/status` is public and includes `"operator_enabled": true|false`:
-whether a usable token is configured on this deployment. It says nothing about
-the token itself. A client can hide operator controls when it is false.
+`GET /api/v1/status` is public and includes both:
+
+- `"open_to_everyone": true|false`: whether everyone may use every route. If so, a
+  client shows its controls to everybody and needs no token.
+- `"operator_enabled": true|false`: whether a usable token is configured on this
+  deployment. It says nothing about the token itself. If both are false, a client
+  can hide its controls.
 
 ## Public routes
 
@@ -94,8 +129,8 @@ the token itself. A client can hide operator controls when it is false.
 Public reads never start work. `POST /api/v1/recommendations/filter` and
 `GET /api/v1/recommendations/{movies,series,anime}` answer **409** with a detail
 starting `No scored results available.` when nothing has been generated yet.
-A client must not react to that 409 by starting a run on a visitor's behalf;
-that needs the token.
+A client must not react to that 409 by starting a run on a visitor's behalf:
+runs are only ever started by somebody who asks for one.
 
 ## Pipeline runs: single flight and cooldown
 
@@ -116,12 +151,12 @@ The catalogue holds what IMDb's files say about each title, such as its cast, an
 what the code makes of them, such as its original language. When that changes
 (`_CATALOGUE_VERSION` in `app/services/candidates.py`), the candidate cache built
 the old way is deleted at the next startup and rebuilt by the next forced or
-training run. The scored results visitors see stay as they were until then, so an
-operator should start one forced run:
+training run. The scored results visitors see stay as they were until then, so
+start one forced run (with `-H "X-Operator-Token: $IMDB_OPERATOR_TOKEN"` where a
+token is needed):
 
 ```bash
-curl -X POST -H "X-Operator-Token: $IMDB_OPERATOR_TOKEN" \
-  "https://<host>/imdb/api/v1/recommendations/start?force=true"
+curl -X POST "https://<host>/imdb/api/v1/recommendations/start?force=true"
 ```
 
 Then poll `GET /imdb/api/v1/status` until `pipeline_running` is false.
@@ -140,12 +175,12 @@ see the old scores, possibly with animated films and series that the old code le
 3. Optional: delete `data/cache/imdb_candidates.json`, if it is still there. It holds the marks of
    the old anime list reader, which missed about 30 films. Without the file the run rebuilds the
    catalogue from IMDb's files first, which takes several minutes more.
-4. Start one run that trains the new model. On the page: open it with `?operator`, enter the token
-   and press *Retrain Model*. Or:
+4. Start one run that trains the new model. On the page: press *Retrain Model* (where a token is
+   needed, open the page with `?operator` first and enter it). Or, with the token as a header where
+   one is needed:
 
    ```bash
-   curl -X POST -H "X-Operator-Token: $IMDB_OPERATOR_TOKEN" \
-     "https://<host>/imdb/api/v1/recommendations/start?retrain=true"
+   curl -X POST "https://<host>/imdb/api/v1/recommendations/start?retrain=true"
    ```
 
    Then poll `GET /imdb/api/v1/status` until `pipeline_running` is false. `pipeline_error` must be

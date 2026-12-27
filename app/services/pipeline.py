@@ -5,7 +5,7 @@ import threading
 import time
 from datetime import UTC, datetime
 
-from app.core.auth import operator_enabled
+from app.core.auth import open_to_everyone, operator_enabled
 from app.core.config import PROJECT_ROOT, get_settings
 from app.models.schemas import (
     CandidateTitle,
@@ -21,6 +21,7 @@ from app.services.candidates import (
 )
 from app.services.dismissed import get_dismissed_ids
 from app.services.ingest import (
+    check_whose_ratings,
     get_seen_imdb_ids,
     load_seen_ledger,
     load_watchlist,
@@ -266,9 +267,10 @@ def _execute_pipeline(
     if imdb_url:
         logger.info("Step 1/4: Fetching ratings CSV from IMDB URL")
         csv_content = fetch_imdb_ratings_csv(imdb_url)
+        titles = load_watchlist(csv_content=csv_content)
+        check_whose_ratings({t.imdb_id: t.user_rating for t in titles})
         watchlist_path = PROJECT_ROOT / settings.data.watchlist_path
         save_ratings_csv(csv_content, watchlist_path)
-        titles = load_watchlist(csv_content=csv_content)
     else:
         titles = load_watchlist()
     # Exclusion uses the seen-ID ledger, not this import alone: IMDB's ratings
@@ -667,4 +669,5 @@ def get_pipeline_status() -> PipelineStatus:
         pipeline_error=progress["error"],
         pipeline_started_at=progress["started_at"],
         operator_enabled=operator_enabled(),
+        open_to_everyone=open_to_everyone(),
     )

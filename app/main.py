@@ -65,9 +65,13 @@ POST /api/v1/download-datasets   ← run once to fetch IMDB data files
 POST /api/v1/recommendations     ← run the pipeline and get results
 ```
 
-## Operator token
+## Who may change things
 
-Routes that change state or start work need the operator token configured in
+With `access.open_to_everyone: true` in `config.yaml`, everyone may start runs, upload
+ratings and change the lists. Ratings are taken only from the person whose ratings the
+app already holds.
+
+With `false`, those routes need the operator token configured in
 `IMDB_OPERATOR_TOKEN` (at least 24 characters), sent as `X-Operator-Token: <token>`
 or `Authorization: Bearer <token>`: 401 without it, 403 when operator actions are
 disabled on this deployment. `GET /api/v1/operator/check` validates a token.

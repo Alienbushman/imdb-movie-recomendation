@@ -7,6 +7,9 @@ closed with 403. Public GETs never start pipeline work, a run in progress turns
 the next one away with 409, and a heavy run inside the cooldown gets 429 with
 Retry-After.
 
+``access.open_to_everyone`` in config.yaml takes the token out of the way. The app
+keeps one person's ratings, so nobody can put somebody else's in their place then.
+
 All offline: no datasets, no network, and every file written lands in tmp_path.
 """
 
@@ -23,12 +26,14 @@ from fastapi.testclient import TestClient
 
 import app.services.dismissed as dismissed_mod
 import app.services.feedback as feedback_mod
+import app.services.ingest as ingest
 import app.services.pipeline as pl
 import app.services.watchlist as watchlist_mod
 from app.api import routes
-from app.core.auth import OPERATOR_DISABLED_DETAIL, require_operator
-from app.core.config import get_settings
+from app.core.auth import OPERATOR_DISABLED_DETAIL, operator_gate_state, require_operator
+from app.core.config import AccessConfig, get_settings
 from app.main import app
+from app.models.schemas import RatedTitle
 
 TOKEN = "gate-test-operator-token-0123456789"
 WRONG = "gate-test-wrong-token-0123456789"
@@ -106,6 +111,7 @@ def isolated(tmp_path, monkeypatch):
     monkeypatch.delenv("IMDB_OPERATOR_TOKEN", raising=False)
     monkeypatch.delenv("IMDB_RETRAIN_COOLDOWN_S", raising=False)
     settings = get_settings()
+    monkeypatch.setattr(settings.access, "open_to_everyone", False)
     monkeypatch.setattr(settings.data, "cache_dir", str(tmp_path / "cache"))
     monkeypatch.setattr(settings.data, "watchlist_path", str(tmp_path / "watchlist.csv"))
     monkeypatch.setattr(dismissed_mod, "DISMISSED_PATH", tmp_path / "dismissed.json")
@@ -438,3 +444,120 @@ def test_cooldown_setting(monkeypatch, raw, seconds):
     if raw is not None:
         monkeypatch.setenv("IMDB_RETRAIN_COOLDOWN_S", raw)
     assert pl.retrain_cooldown_seconds() == seconds
+
+
+# ---------------------------------------------------------------------------
+# Open to everyone: no token, and still nobody can replace the ratings by their own
+# ---------------------------------------------------------------------------
+
+COLUMNS = (
+    "Const,Your Rating,Date Rated,Title,Original Title,URL,Title Type,IMDb Rating,"
+    "Runtime (mins),Year,Genres,Num Votes,Release Date,Directors"
+)
+KEPT = {f"tt{n:07d}": 1 + n % 10 for n in range(1, 101)}
+OTHER_TITLES = {f"tt{n:07d}": 1 + n % 10 for n in range(5001, 5101)}
+
+
+def _csv(scores: dict[str, int]) -> str:
+    rest = "2026-01-01,T,T,u,Movie,7.0,100,2000,Drama,1000,2000-01-01,D"
+    return "\n".join([COLUMNS, *(f"{i},{score},{rest}" for i, score in scores.items())])
+
+
+def _upload(client: TestClient, scores: dict[str, int]):
+    files = {"file": ("ratings.csv", _csv(scores).encode(), "text/csv")}
+    return client.post("/api/v1/upload-watchlist", files=files)
+
+
+@pytest.fixture()
+def everyone(client, monkeypatch) -> TestClient:
+    """Somebody without the token, where one is configured and none is needed."""
+    monkeypatch.setenv("IMDB_OPERATOR_TOKEN", TOKEN)
+    monkeypatch.setattr(get_settings().access, "open_to_everyone", True)
+    return client
+
+
+def test_a_deployment_is_closed_unless_its_config_opens_it():
+    assert AccessConfig().open_to_everyone is False
+
+
+@pytest.mark.parametrize("method,path", GATED_ROUTES, ids=[f"{m} {p}" for m, p in GATED_ROUTES])
+def test_everyone_may_use_every_route(everyone, method, path):
+    # 404 is the stub's missing datasets: the run itself was started.
+    assert _call(everyone, method, path).status_code in (200, 202, 404)
+
+
+def test_status_and_log_say_whether_everyone_may(everyone, monkeypatch):
+    assert everyone.get("/api/v1/status").json()["open_to_everyone"] is True
+    assert "open to everyone" in operator_gate_state()
+    monkeypatch.setattr(get_settings().access, "open_to_everyone", False)
+    assert everyone.get("/api/v1/status").json()["open_to_everyone"] is False
+    assert "open to everyone" not in operator_gate_state()
+
+
+def test_with_nothing_kept_any_ratings_are_welcome(everyone):
+    assert _upload(everyone, {"tt0000001": 8}).status_code == 200
+
+
+@pytest.mark.parametrize(
+    "newer",
+    [KEPT, {**KEPT, **OTHER_TITLES}, dict(list(KEPT.items())[45:])],
+    ids=["same", "twice as many", "IMDb's page without the oldest"],
+)
+def test_newer_ratings_of_the_same_person_are_taken(everyone, tmp_path, newer):
+    assert _upload(everyone, KEPT).status_code == 200
+    assert _upload(everyone, newer).status_code == 200
+    assert (tmp_path / "watchlist.csv").read_text(encoding="utf-8") == _csv(newer)
+
+
+@pytest.mark.parametrize(
+    "others",
+    [OTHER_TITLES, {i: 11 - score for i, score in KEPT.items()}, {"tt0000001": 2}, {}],
+    ids=["other titles", "same titles, other scores", "a single true rating", "no ratings"],
+)
+def test_another_persons_ratings_change_nothing(everyone, tmp_path, others):
+    assert _upload(everyone, KEPT).status_code == 200
+    res = _upload(everyone, others)
+    assert res.status_code == 422
+    # Without numbers: they would give away single ratings to whoever tries one at a time.
+    assert "another person" in res.json()["detail"]
+    assert not any(c.isdigit() for c in res.json()["detail"])
+    assert (tmp_path / "watchlist.csv").read_text(encoding="utf-8") == _csv(KEPT)
+    assert ingest.load_seen_ledger() == set(KEPT)
+
+
+def test_without_a_file_the_last_run_tells_whose_ratings_they_are(everyone):
+    from app.services.scored_store import write_rated_titles
+
+    blank = dict.fromkeys(["title", "original_title", "date_rated", "release_date", "url"], "")
+    facts = {"title_type": "Movie", "imdb_rating": 7.0, "runtime_mins": 100, "year": 2000}
+    write_rated_titles(
+        [
+            RatedTitle(
+                imdb_id=i, user_rating=s, genres=[], num_votes=1, directors=[], **blank, **facts
+            )
+            for i, s in KEPT.items()
+        ]
+    )
+    assert _upload(everyone, OTHER_TITLES).status_code == 422
+    assert _upload(everyone, KEPT).status_code == 200
+
+
+@pytest.mark.parametrize("fetched,taken", [({**KEPT, "tt0000999": 9}, True), (OTHER_TITLES, False)])
+def test_ratings_fetched_from_imdb_are_checked_too(everyone, tmp_path, monkeypatch, fetched, taken):
+    assert _upload(everyone, KEPT).status_code == 200
+    monkeypatch.setattr(pl, "load_watchlist", ingest.load_watchlist)
+    monkeypatch.setattr(pl, "load_candidates_from_datasets", _no_datasets)
+    monkeypatch.setattr(pl, "fetch_imdb_ratings_csv", lambda url: _csv(fetched))
+    assert everyone.post(f"{ASYNC_RUN}?retrain=true&imdb_url=ur0000001").status_code == 202
+    _wait_idle()
+    error = everyone.get("/api/v1/status").json()["pipeline_error"]
+    assert ("no datasets" if taken else "another person") in error
+    now = (tmp_path / "watchlist.csv").read_text(encoding="utf-8")
+    assert now == _csv(fetched if taken else KEPT)
+    assert ingest.load_seen_ledger() == set(fetched) | set(KEPT) if taken else set(KEPT)
+
+
+def test_the_operator_may_switch_to_another_persons_ratings(operator, tmp_path):
+    assert _upload(operator, KEPT).status_code == 200
+    assert _upload(operator, OTHER_TITLES).status_code == 200
+    assert (tmp_path / "watchlist.csv").read_text(encoding="utf-8") == _csv(OTHER_TITLES)

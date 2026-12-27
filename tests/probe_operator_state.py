@@ -8,6 +8,7 @@ It is a script, not a pytest module: nothing in it is collected. It copies ``app
 and ``config.yaml`` into a fresh temporary directory and imports the app from
 there, so ``PROJECT_ROOT`` and every path derived from it (the stores, the scored
 results, the candidate cache, the model, the datasets) point into that directory.
+The copied config is set to ``access.open_to_everyone: false``: that is the gate.
 The checkout's own ``data/`` is never opened. It seeds a ``data/`` tree shaped like
 a deployed site, drives the app in-process with Starlette's TestClient, and hashes
 every file in the copy, outside ``app/``, before and after each phase:
@@ -139,7 +140,9 @@ def main() -> int:
     tmp = Path(tempfile.mkdtemp(prefix="operator-state-probe-")).resolve()
     try:
         shutil.copytree(ROOT / "app", tmp / "app", ignore=shutil.ignore_patterns("__pycache__"))
-        shutil.copy2(ROOT / "config.yaml", tmp / "config.yaml")
+        config_text = (ROOT / "config.yaml").read_text(encoding="utf-8")
+        closed = config_text.replace("open_to_everyone: true", "open_to_everyone: false")
+        (tmp / "config.yaml").write_text(closed, encoding="utf-8")
         os.environ.pop("IMDB_OPERATOR_TOKEN", None)
         os.environ["IMDB_RETRAIN_COOLDOWN_S"] = "0"
         sys.path.insert(0, str(tmp))
