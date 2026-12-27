@@ -28,7 +28,7 @@ A personalized movie/series recommendation system that learns your taste from yo
 │       ├── recommend.py    # Scoring, filtering, ranking, explanations
 │       ├── scored_store.py # SQLite persistence for scored candidates
 │       ├── dismissed.py    # Persistent dismiss list (JSON file)
-│       ├── similar.py      # Cosine-similarity engine for "find similar titles"
+│       ├── similar.py      # "Find similar titles": the model's trees, then genres and people
 │       ├── scrape.py       # Fetches IMDB ratings CSV from user URL
 │       ├── tmdb.py         # TMDB API integration (keywords; opt-in via TMDB_API_KEY)
 │       └── omdb.py         # OMDb API integration (critic scores; opt-in via OMDB_API_KEY)
@@ -111,6 +111,7 @@ still downloading.
 - **A language model's ratings come from a file, never from a call** — the app reads the optional `data/second_opinion.csv` and mixes it into the expected rating (`docs/second_opinion.md`). It is made from the whole rating history, so `eval.run_eval` must never read it.
 - **Anime and animation are different things** — the anime tab holds the titles on the anime list, and Japanese animation that the list misses (about one in eight). Other animation (Coco, Arcane) belongs with films and series, and until December 2026 appeared nowhere.
 
+- **Find similar never sorts two scales together** — the model's trees and the comparison of genres and people give different numbers. So the 200 titles that the trees put closest to the seed come first, and all others follow by genres and people, scaled to stay below them (`similar.py`). The trees must not judge the others: they tell titles apart by descriptions, which nineteen in twenty lack, and their index (`data/cache/leaf_indices.npz`) leaves out titles that are new since it was built. Under a narrow filter such titles are most of the list, and an animated family film then got dramas. The 200 are chosen before any filter, so a filter only takes titles away and never changes how similar one is.
 - **SQLite scored store** — `data/cache/scored_candidates.db` persists LightGBM scores after every `POST /recommendations`. GET endpoints query SQLite instead of holding all candidates in memory — keeps post-pipeline RAM under ~500 MB. `force=true` rescores everything. A run writes a new file and swaps it in when it is complete (`replacing_database`): rewriting the live one locks it, and every list answers 409 meanwhile.
 - **`/profile` shows what the last run stored** (`load_rated_titles`, `load_crew`) — reading the cast from `title.principals` and `name.basics` takes minutes, and a proxy gives up on a request after one. So new ratings appear there with the next run.
 - **Candidate JSON cache** — `data/cache/imdb_candidates.json` avoids reprocessing ~1GB of IMDB TSV files on every run. Delete it to force a rebuild (needed when `CandidateTitle` schema changes).

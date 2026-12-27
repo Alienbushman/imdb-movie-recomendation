@@ -78,8 +78,8 @@ def test_the_trees_compare_only_titles_that_are_described(client, monkeypatch):
     monkeypatch.setattr(get_settings().similarity, "method", "leaves")
     monkeypatch.setattr(similar, "load_title_traits", lambda: {"tt0000001": ()})
     monkeypatch.setattr(
-        "app.services.leaf_similarity.find_similar_by_leaves",
-        lambda _id, top_n: [("tt0000003", 0.9), ("tt0000002", 0.1), ("tt0000001", 0.1)],
+        "app.services.leaf_similarity.similarities_by_id",
+        lambda _id, ids: {"tt0000003": 0.9, "tt0000002": 0.1, "tt0000001": 0.1},
     )
 
     def nearest(seed: str) -> str:

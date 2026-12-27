@@ -463,9 +463,10 @@ def get_similar_titles(
 ):
     """Find titles most similar to a given seed title.
 
-    Similarity is computed using genre overlap, shared directors/actors,
-    language match, era proximity, and IMDB rating proximity. Results include
-    a similarity score (0-1) and human-readable explanations.
+    The titles that the trees of the taste model put closest to the seed come
+    first. The others follow by genre overlap, shared directors/actors, language
+    match, era proximity, and IMDB rating proximity. Results include a similarity
+    score (0-1) and human-readable explanations.
 
     Use the `seen` parameter to filter by whether the user has rated the title.
     """

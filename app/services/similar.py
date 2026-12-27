@@ -1,11 +1,22 @@
 """Similarity engine for finding titles similar to a given seed.
 
-T2.7: ``find_similar`` dispatches by ``settings.similarity.method``. The
-``"leaves"`` path uses tree-leaf embeddings from the trained LightGBM model
-(see ``leaf_similarity.py``) and ``"jaccard"`` is the legacy heuristic, used
-when no model is available or nothing describes the seed (``title_traits.py``).
+T2.7: ``settings.similarity.method`` decides how titles are compared. ``"leaves"`` asks the
+trees of the trained LightGBM model (see ``leaf_similarity.py``), ``"jaccard"`` compares genres,
+people, language, era and rating (``compute_similarity``). The two give different numbers, so one
+list must never hold both as they are.
+
+With ``"leaves"`` the ``_CLOSEST`` titles of the whole index come first. All others follow in the
+order of ``compute_similarity``, scaled to stay below them. Among those are the titles without a
+description (``title_traits.py``), nineteen in twenty, because the descriptions are what the trees
+tell titles apart by, and the titles that are new since the index was built. For a seed without a
+description or outside the index, and without a model, ``compute_similarity`` orders them all.
+
+Measured in December 2026 by hiding descriptions: for a title without one, the trees' answer says
+little about how close it really is (rank correlation 0.18, ``compute_similarity`` 0.40, the trees
+with the description 0.57).
 """
 
+import heapq
 import json
 import logging
 import sqlite3
@@ -25,6 +36,10 @@ from app.services.scored_store import (
 from app.services.title_traits import load_title_traits
 
 logger = logging.getLogger(__name__)
+
+# How many titles the trees put in order. Further down genres and people do better: with 400 the
+# lists were worse on the whole, with 100 about as good. One request can ask for 200 as well.
+_CLOSEST = 200
 
 
 def _parse_json_field(row: sqlite3.Row, field: str) -> list[str]:
@@ -204,9 +219,10 @@ def find_similar(
         LookupError: If seed title is not found.
 
     T2.7: When ``settings.similarity.method == "leaves"`` (the default) and a
-    trained model is available, similarities come from tree-leaf overlap. The
-    Jaccard heuristic is kept as a fallback so the API never 500s when the
-    model is being retrained.
+    trained model is available, the closest titles come from tree-leaf overlap
+    (see the top of this file). The Jaccard heuristic orders the others, and all
+    of them without a model, so the API never 500s when the model is being
+    retrained.
     """
     from app.services.pipeline import _state
 
@@ -270,26 +286,19 @@ def find_similar(
     # Query all candidates
     rows = query_all_candidates_lightweight(filters)
 
-    # T2.7: try leaf-embedding similarity first; fall back to Jaccard if the
-    # model isn't available or the seed isn't in the leaf cache (e.g. a rated
-    # title that never reached the candidate set).
+    # T2.7: the trees say which titles of the whole index are the closest, whatever the filters
+    # leave of them. So a filter never changes how similar a title is.
     settings = get_settings()
-    leaf_map: dict[str, float] | None = None
+    by_trees: dict[str, float] = {}
     # The trees tell titles apart by their descriptions. Without one the seed would match
     # whatever else has none, so the genre and people comparison does better.
     if settings.similarity.method == "leaves" and imdb_id in load_title_traits():
-        from app.services.leaf_similarity import find_similar_by_leaves
+        from app.services.leaf_similarity import similarities_by_id
 
-        # Pull the full set so we can re-rank the filtered candidates ourselves
-        # rather than asking the leaf engine to know about filters.
-        leaf_pairs = find_similar_by_leaves(imdb_id, top_n=len(rows) + 1)
-        if leaf_pairs is not None:
-            leaf_map = {cid: s for cid, s in leaf_pairs}
-            logger.info(
-                "Using leaf-embedding similarity for %s (cache hits=%d)",
-                imdb_id,
-                len(leaf_map),
-            )
+        by_trees = similarities_by_id(imdb_id, load_title_traits())
+        logger.info("Similar to %s: the trees compared %d titles", imdb_id, len(by_trees))
+    closest = heapq.nlargest(_CLOSEST, by_trees.values())
+    least = closest[-1] if closest else 1.0
 
     # Score each candidate
     scored: list[tuple[float, sqlite3.Row]] = []
@@ -298,16 +307,15 @@ def find_similar(
         if cand_id == imdb_id:
             continue  # skip the seed itself
 
-        if leaf_map is not None and cand_id in leaf_map:
-            sim = leaf_map[cand_id]
-        else:
+        sim = by_trees.get(cand_id, 0.0)
+        if sim < least:
             cand_genres = set(json.loads(row["genres"]))
             cand_directors = json.loads(row["directors"])
             cand_actors = json.loads(row["actors"])
             cand_language = row["language"]
             cand_year = row["year"]
             cand_rating = row["imdb_rating"]
-            sim = compute_similarity(
+            sim = least * compute_similarity(
                 seed_genres,
                 seed_directors,
                 seed_actors,

@@ -18,6 +18,7 @@ import logging
 import sqlite3
 import threading
 import time
+from collections.abc import Iterable
 
 import numpy as np
 
@@ -191,24 +192,24 @@ def similarity_by_leaves(seed_leaves: np.ndarray, candidate_leaves: np.ndarray) 
     return np.mean(candidate_leaves == seed_leaves, axis=1).astype(float)
 
 
-def find_similar_by_leaves(seed_imdb_id: str, top_n: int = 50) -> list[tuple[str, float]] | None:
-    """Return (imdb_id, similarity) pairs ranked by leaf overlap.
+def similarities_by_id(seed_imdb_id: str, imdb_ids: Iterable[str]) -> dict[str, float]:
+    """Leaf overlap between the seed and each of these titles.
 
-    Returns None when leaf similarity is unavailable (no model / no scored DB).
-    The caller should then fall back to the legacy Jaccard path.
+    The index leaves some out: titles new to the catalogue since it was built, for one. The
+    result is empty without a model or a scored DB, and for a seed that is not in the index.
     """
     cache = _get_cache()
     if cache is None:
-        return None
+        return {}
     id_to_row = _id_to_row(cache)
     if seed_imdb_id not in id_to_row:
-        # Seed isn't in the candidate matrix — caller should fall back.
-        return None
-    seed_idx = id_to_row[seed_imdb_id]
-    sims = similarity_by_leaves(cache["leaves"][seed_idx], cache["leaves"])
-    sims[seed_idx] = -1.0  # exclude self
-    top_idx = np.argsort(-sims)[:top_n]
-    return [(str(cache["ids"][i]), float(sims[i])) for i in top_idx if sims[i] >= 0.0]
+        return {}
+    known = [i for i in imdb_ids if i in id_to_row and i != seed_imdb_id]
+    leaves = cache["leaves"]
+    sims = similarity_by_leaves(
+        leaves[id_to_row[seed_imdb_id]], leaves[[id_to_row[i] for i in known]]
+    )
+    return dict(zip(known, sims.tolist()))
 
 
 def pairwise_similarity_by_id(a_id: str, b_id: str) -> float:

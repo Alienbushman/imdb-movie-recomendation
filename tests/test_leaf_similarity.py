@@ -8,8 +8,8 @@ import pytest
 
 from app.services.leaf_similarity import (
     _load_cache_from_disk,
-    find_similar_by_leaves,
     pairwise_similarity_by_id,
+    similarities_by_id,
     similarity_by_leaves,
 )
 
@@ -71,7 +71,7 @@ class TestSimilarityByLeaves:
 
 
 # ---------------------------------------------------------------------------
-# find_similar_by_leaves — integration with cache
+# similarities_by_id — integration with cache
 # ---------------------------------------------------------------------------
 
 def _make_fake_cache(n: int = 5, n_trees: int = 4) -> dict:
@@ -83,60 +83,33 @@ def _make_fake_cache(n: int = 5, n_trees: int = 4) -> dict:
     return {"ids": ids, "leaves": leaves}
 
 
-class TestFindSimilarByLeaves:
-    def test_returns_none_when_no_cache(self):
+class TestSimilaritiesById:
+    def test_empty_when_no_cache(self):
         with patch("app.services.leaf_similarity._get_cache", return_value=None):
-            result = find_similar_by_leaves("tt0000000")
-        assert result is None
+            assert similarities_by_id("tt0000000", ["tt0000001"]) == {}
 
-    def test_returns_none_when_seed_not_in_cache(self):
-        cache = _make_fake_cache()
-        with patch("app.services.leaf_similarity._get_cache", return_value=cache):
-            result = find_similar_by_leaves("tt9999999")
-        assert result is None
+    def test_empty_when_seed_not_in_cache(self):
+        with patch("app.services.leaf_similarity._get_cache", return_value=_make_fake_cache()):
+            assert similarities_by_id("tt9999999", ["tt0000001"]) == {}
 
-    def test_returns_list_of_tuples(self):
-        cache = _make_fake_cache()
+    def test_every_title_asked_for_and_no_other(self):
+        """However few they are, and however many the index ranks before them."""
+        cache = _make_fake_cache(n=50, n_trees=20)
+        ids = [str(i) for i in cache["ids"]]
+        share = {i: float(np.mean(cache["leaves"][n] == cache["leaves"][0])) for n, i in enumerate(ids)}
         with patch("app.services.leaf_similarity._get_cache", return_value=cache):
-            result = find_similar_by_leaves("tt0000000", top_n=3)
-        assert result is not None
-        assert all(isinstance(imdb_id, str) and isinstance(sim, float) for imdb_id, sim in result)
+            last = sorted(ids[1:], key=share.get)[:2]
+            assert similarities_by_id(ids[0], last) == pytest.approx({i: share[i] for i in last})
+            assert similarities_by_id(ids[0], ids) == pytest.approx({i: share[i] for i in ids[1:]})
 
-    def test_self_excluded(self):
-        cache = _make_fake_cache()
-        with patch("app.services.leaf_similarity._get_cache", return_value=cache):
-            result = find_similar_by_leaves("tt0000000", top_n=10)
-        ids = [imdb_id for imdb_id, _ in result]
-        assert "tt0000000" not in ids
+    def test_identical_row_is_1_and_the_seed_itself_is_left_out(self):
+        with patch("app.services.leaf_similarity._get_cache", return_value=_make_fake_cache()):
+            assert similarities_by_id("tt0000000", ["tt0000000", "tt0000001"]) == {"tt0000001": 1.0}
 
-    def test_identical_row_ranked_first(self):
-        """tt0000001 is a clone of tt0000000, so should be top hit."""
-        cache = _make_fake_cache()
-        with patch("app.services.leaf_similarity._get_cache", return_value=cache):
-            result = find_similar_by_leaves("tt0000000", top_n=10)
-        assert result is not None
-        top_id, top_sim = result[0]
-        assert top_id == "tt0000001"
-        assert top_sim == pytest.approx(1.0)
-
-    def test_scores_descending(self):
-        cache = _make_fake_cache(n=10, n_trees=20)
-        with patch("app.services.leaf_similarity._get_cache", return_value=cache):
-            result = find_similar_by_leaves("tt0000000", top_n=9)
-        sims = [s for _, s in result]
-        assert sims == sorted(sims, reverse=True)
-
-    def test_top_n_respected(self):
-        cache = _make_fake_cache(n=10)
-        with patch("app.services.leaf_similarity._get_cache", return_value=cache):
-            result = find_similar_by_leaves("tt0000000", top_n=3)
-        assert len(result) <= 3
-
-    def test_all_non_negative_scores(self):
-        cache = _make_fake_cache(n=8, n_trees=10)
-        with patch("app.services.leaf_similarity._get_cache", return_value=cache):
-            result = find_similar_by_leaves("tt0000000", top_n=7)
-        assert all(s >= 0.0 for _, s in result)
+    def test_titles_that_are_not_in_the_index_are_left_out(self):
+        with patch("app.services.leaf_similarity._get_cache", return_value=_make_fake_cache()):
+            assert list(similarities_by_id("tt0000000", ["tt9999999", "tt0000002"])) == ["tt0000002"]
+            assert similarities_by_id("tt0000000", ["tt9999999"]) == {}
 
 
 @pytest.mark.parametrize("content", [b"", b"PK\x03\x04 and then the server was stopped"])
