@@ -1,9 +1,14 @@
-"""Unit tests for app.services.candidates — crew loading, name resolution, writer lookup."""
+"""Unit tests for app.services.candidates — crew loading, name resolution, writer lookup, cast."""
 
 import gzip
 import io
 
-from app.services.candidates import _load_crew_data, _resolve_names
+import pandas as pd
+import pytest
+
+from app.core.config import get_settings
+from app.services import candidates as cand
+from app.services.candidates import _build_person_dicts, _load_crew_data, _resolve_names
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -204,3 +209,112 @@ class TestWriterRoundTrip:
         assert "Writer B" in profile.writer_avg, "Writer B should be in taste profile"
         # Writer A appears in a 9-rated and a 6-rated film — avg pulled toward global mean
         assert 6.0 < profile.writer_avg["Writer A"] < 9.0
+
+
+# ---------------------------------------------------------------------------
+# The cast: IMDb has a row per character, a title has three places for people
+# ---------------------------------------------------------------------------
+
+NAMES = {"nm1": "Ann Able", "nm2": "Bo Baker", "nm3": "Cy Cole", "nm4": "Di Dunn"}
+THREE = ["Ann Able", "Bo Baker", "Cy Cole"]
+
+
+def _principals(*rows: tuple[str, int, str, str]) -> pd.DataFrame:
+    """Rows of title.principals: title, place in the credits, person, category."""
+    frame = pd.DataFrame(rows, columns=["tconst", "ordering", "nconst", "category"])
+    return frame.astype({"ordering": "Int16"})
+
+
+class TestCast:
+    def test_an_actor_with_several_characters_takes_one_place(self):
+        principals = _principals(
+            ("tt1", 1, "nm1", "actor"),
+            ("tt1", 2, "nm1", "actor"),
+            ("tt1", 3, "nm1", "actor"),
+            ("tt1", 4, "nm2", "actress"),
+            ("tt1", 5, "nm1", "actor"),
+            ("tt1", 6, "nm3", "actor"),
+            ("tt1", 7, "nm4", "actress"),
+            ("tt2", 1, "nm4", "actress"),
+            ("tt2", 2, "nm1", "actor"),
+        )
+        actors, _, _ = _build_person_dicts(principals, NAMES)
+        assert actors == {"tt1": THREE, "tt2": ["Di Dunn", "Ann Able"]}
+
+    def test_the_first_character_decides_the_place(self):
+        principals = _principals(
+            ("tt1", 5, "nm1", "actor"),
+            ("tt1", 3, "nm3", "actor"),
+            ("tt1", 2, "nm2", "actress"),
+            ("tt1", 1, "nm1", "actor"),
+        )
+        assert _build_person_dicts(principals, NAMES)[0] == {"tt1": THREE}
+
+    def test_two_actors_who_share_a_name_are_two_people(self):
+        principals = _principals(
+            ("tt1", 1, "nm1", "actor"),
+            ("tt1", 2, "nm5", "actor"),
+            ("tt1", 3, "nm2", "actress"),
+        )
+        actors, _, _ = _build_person_dicts(principals, {**NAMES, "nm5": "Ann Able"})
+        assert actors == {"tt1": ["Ann Able", "Ann Able", "Bo Baker"]}
+
+    def test_whoever_also_composes_or_films_counts_there_too(self):
+        principals = _principals(
+            ("tt1", 1, "nm1", "actor"),
+            ("tt1", 2, "nm1", "actor"),
+            ("tt1", 8, "nm1", "composer"),
+            ("tt1", 9, "nm1", "cinematographer"),
+        )
+        one = {"tt1": ["Ann Able"]}
+        assert _build_person_dicts(principals, NAMES) == (one, one, one)
+
+    @pytest.fixture
+    def imdb_files(self, tmp_path, monkeypatch):
+        """IMDb's six files, holding an unrated and a rated film with the same credits."""
+        films = ("tt1", "tt2")
+        places = ("nm1", "nm1", "nm1", "nm2", "nm3", "nm4")
+        files = {
+            "title_basics": [
+                "tconst\ttitleType\tprimaryTitle\toriginalTitle\tisAdult\tstartYear\tendYear"
+                "\truntimeMinutes\tgenres",
+                *(f"{t}\tmovie\tFilm\tFilm\t0\t2001\t\\N\t90\tAnimation" for t in films),
+            ],
+            "title_ratings": [
+                "tconst\taverageRating\tnumVotes",
+                *(f"{t}\t7.5\t5000" for t in films),
+            ],
+            "title_principals": [
+                "tconst\tordering\tnconst\tcategory\tjob\tcharacters",
+                *(
+                    f'{t}\t{i}\t{nconst}\tactor\t\\N\t["Character {i}"]'
+                    for t in films
+                    for i, nconst in enumerate(places, start=1)
+                ),
+            ],
+            "name_basics": [
+                "nconst\tprimaryName",
+                *(f"{nconst}\t{name}" for nconst, name in NAMES.items()),
+            ],
+            "title_akas": [
+                "titleId\tordering\ttitle\tregion\tlanguage\ttypes\tattributes\tisOriginalTitle",
+                *(f"{t}\t1\tFilm\tUS\ten\t\\N\t\\N\t1" for t in films),
+            ],
+            "title_crew": ["tconst\tdirectors\twriters", *(f"{t}\tnm4\tnm4" for t in films)],
+        }
+        settings = get_settings()
+        for name, rows in files.items():
+            path = tmp_path / f"{name}.tsv.gz"
+            path.write_bytes(_make_tsv_gz(rows))
+            monkeypatch.setattr(settings.imdb_datasets, name, str(path))
+        monkeypatch.setattr(settings.data, "cache_dir", str(tmp_path / "cache"))
+        monkeypatch.setattr(cand, "_dataset_dir", lambda: tmp_path)
+
+    def test_unrated_and_rated_titles_name_three_different_people(self, imdb_files):
+        (unrated,), rated_actors, *_ = cand.load_candidates_from_datasets({"tt2"})
+        assert (unrated.imdb_id, unrated.actors) == ("tt1", THREE)
+        assert rated_actors == {"tt2": THREE}
+        # Next time the catalogue comes from the cache, and the rated titles' cast on its own.
+        (cached,), rated_actors, *_ = cand.load_candidates_from_datasets({"tt2"})
+        assert (cached.actors, rated_actors) == (THREE, None)
+        assert cand.load_crew_for_rated_titles(["tt2"])[0] == {"tt2": THREE}

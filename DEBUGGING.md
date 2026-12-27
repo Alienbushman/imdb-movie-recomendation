@@ -95,11 +95,13 @@ query params or the backend received them incorrectly.
 
 ### Cache invalidation
 
-The candidate cache at `data/cache/imdb_candidates.json` is only rebuilt when deleted. The scored
-results cache is in-memory only and clears on every server restart.
+The server deletes the candidate cache at `data/cache/imdb_candidates.json` at startup when another
+version of the code built it (`_CATALOGUE_VERSION` in `app/services/candidates.py`). The next forced
+or training run rebuilds it. The scored results in `data/cache/scored_candidates.db` stay as they are
+until that run has finished.
 
 ```bash
-# Force candidate rebuild
+# Rebuild the candidates for any other reason: delete them, then start a forced run
 rm data/cache/imdb_candidates.json
 ```
 

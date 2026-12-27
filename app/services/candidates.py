@@ -17,12 +17,11 @@ IMDb uses quotation marks in these files as plain text, so every ``read_csv`` he
 needs ``quoting=csv.QUOTE_NONE``. With pandas' default, a title that opens a
 quotation mark and never closes it swallows all rows up to the next one.
 
-Cache invalidation: delete ``data/cache/imdb_candidates.json`` after any change
-that adds or renames fields on ``CandidateTitle``. ``invalidate_stale_cache()``
-(called at server startup) deletes the cache automatically when a known set of
-required fields is missing, or when ``imdb_candidates.meta.json`` beside it does not
-record the current ``_LANG_RULES_VERSION``. Bump that version whenever the
-language-inference rules change, so cached titles are re-labelled.
+Cache invalidation: raise ``_CATALOGUE_VERSION`` with every change to what this module
+reads from those files or makes of it, such as the language rules or the cast.
+``invalidate_stale_cache()`` (called at server startup) deletes the cache when
+``imdb_candidates.meta.json`` beside it does not record the current version, or when a
+known set of required fields is missing. The next forced or training run rebuilds it.
 
 Key functions:
 - ``download_datasets`` — fetch all six TSV files from datasets.imdbws.com
@@ -223,12 +222,12 @@ _ENGLISH_REGIONS: frozenset[str] = frozenset(
     }
 )
 
-# Version of the language-inference rules in _load_language_data. Recorded in
-# imdb_candidates.meta.json by _save_cache; invalidate_stale_cache() drops a
-# candidate cache recorded under any other version (or none), because cached
-# titles keep the language they were labelled with when the cache was built.
-# Version 3: same rules, but title.akas is read without quote handling.
-_LANG_RULES_VERSION = 3
+# Version of the catalogue as this module builds it. Recorded in imdb_candidates.meta.json
+# by _save_cache; invalidate_stale_cache() drops a candidate cache recorded under any other
+# version (or none), because cached titles stay what they were when the cache was built.
+# Versions 1 to 3 counted changes to the languages alone, under the name "lang_rules".
+# Version 4: an actor with several characters takes one of a title's three places.
+_CATALOGUE_VERSION = 4
 _CACHE_META_NAME = "imdb_candidates.meta.json"
 
 # Rows per chunk when streaming large TSV files. 500K rows keeps each chunk
@@ -394,17 +393,17 @@ def _save_cache(data: list[dict]) -> None:
         json.dump(data, f)
     # Written after the cache: a crash in between leaves a cache without a meta
     # file, which invalidate_stale_cache() rebuilds rather than trusts.
-    _cache_meta_path().write_text(json.dumps({"lang_rules": _LANG_RULES_VERSION}))
+    _cache_meta_path().write_text(json.dumps({"version": _CATALOGUE_VERSION}))
     logger.info("Cached %d candidates to %s", len(data), path)
 
 
-def _cached_lang_rules_version() -> int | None:
-    """The language-rules version recorded beside the cache, or None if unknown."""
+def _cached_version() -> int | None:
+    """The catalogue version recorded beside the cache, or None if unknown."""
     try:
         meta = json.loads(_cache_meta_path().read_text())
     except (OSError, ValueError):
         return None
-    version = meta.get("lang_rules") if isinstance(meta, dict) else None
+    version = meta.get("version") if isinstance(meta, dict) else None
     return version if isinstance(version, int) else None
 
 
@@ -450,8 +449,8 @@ def _attach_tmdb_keywords(candidates: list[CandidateTitle]) -> int:
 def invalidate_stale_cache() -> bool:
     """Delete the candidate cache if it is stale.
 
-    Stale means built under other language rules (``imdb_candidates.meta.json``
-    missing, unreadable or recording a version other than ``_LANG_RULES_VERSION``),
+    Stale means built by another version of this module (``imdb_candidates.meta.json``
+    missing, unreadable or recording a version other than ``_CATALOGUE_VERSION``),
     missing required fields, or corrupt. Reads only the first 16 KB to inspect
     the first object — avoids loading hundreds of MB just to check a single
     entry's keys.
@@ -461,13 +460,13 @@ def invalidate_stale_cache() -> bool:
     path = _cache_path()
     if not path.exists():
         return False
-    rules = _cached_lang_rules_version()
-    if rules != _LANG_RULES_VERSION:
+    version = _cached_version()
+    if version != _CATALOGUE_VERSION:
         _delete_cache(path)
         logger.info(
-            "Deleted candidate cache built by language rules %s (current: %d)",
-            rules if rules is not None else "of unknown version",
-            _LANG_RULES_VERSION,
+            "Deleted candidate cache of catalogue version %s (current: %d)",
+            version if version is not None else "unknown",
+            _CATALOGUE_VERSION,
         )
         return True
     try:
@@ -641,14 +640,19 @@ def _load_name_lookup_for_nconsts(names_path: Path, nconsts: set[str]) -> dict[s
 def _build_person_dicts(
     principals: pd.DataFrame, name_lookup: dict[str, str]
 ) -> tuple[dict[str, list[str]], dict[str, list[str]], dict[str, list[str]]]:
-    """Resolve names and build actors, composers, cinematographers dicts."""
+    """Resolve names and build actors, composers, cinematographers dicts.
+
+    An actor has a row per character, so somebody with three characters used to be all three
+    of a title's actors. Everyone counts once, by number: two people can share a name.
+    Composers and cinematographers have one row per person.
+    """
     principals = principals.copy()
     principals["name"] = principals["nconst"].map(name_lookup)
     principals = principals.dropna(subset=["name"])
 
     actors_by_title: dict[str, list[str]] = {}
     is_actor = principals["category"].isin(["actor", "actress"])
-    actors_df = principals[is_actor].sort_values("ordering")
+    actors_df = principals[is_actor].sort_values("ordering").drop_duplicates(["tconst", "nconst"])
     for tconst, group in actors_df.groupby("tconst"):
         actors_by_title[str(tconst)] = group["name"].head(3).tolist()
 

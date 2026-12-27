@@ -110,13 +110,14 @@ that needs the token.
 - A plain run (none of those parameters) is never throttled; when results
   exist it just returns them.
 
-## After deploying a language-rules change
+## After deploying a change to the catalogue
 
-Candidate titles carry the original language inferred from IMDb's `title.akas`.
-When those rules change (`_LANG_RULES_VERSION` in `app/services/candidates.py`),
-the candidate cache built under the old rules is deleted at the next startup
-and rebuilt by the next run. The scored results visitors see keep the old
-labels until then, so an operator should start one forced run:
+The catalogue holds what IMDb's files say about each title, such as its cast, and
+what the code makes of them, such as its original language. When that changes
+(`_CATALOGUE_VERSION` in `app/services/candidates.py`), the candidate cache built
+the old way is deleted at the next startup and rebuilt by the next forced or
+training run. The scored results visitors see stay as they were until then, so an
+operator should start one forced run:
 
 ```bash
 curl -X POST -H "X-Operator-Token: $IMDB_OPERATOR_TOKEN" \

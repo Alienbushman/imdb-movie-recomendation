@@ -91,7 +91,8 @@ The pipeline runs 4 steps in sequence:
 
 1. **Cache invalidation** — `invalidate_stale_cache()` runs synchronously. It reads the
    first 16 KB of `data/cache/imdb_candidates.json` and deletes the file if any required
-   field (e.g. `is_anime`, `languages`) is absent from the first record. This prevents
+   field (e.g. `is_anime`, `languages`) is absent from the first record, or if
+   `imdb_candidates.meta.json` next to it records another `_CATALOGUE_VERSION`. This prevents
    silent stale-cache bugs after schema changes without loading hundreds of MB.
 
 2. **Background dataset download** — a daemon thread starts `download_datasets()`, which
@@ -238,7 +239,8 @@ A subtask is complete when **all** of the following are true:
 
 ## Gotchas
 
-- **Candidate cache invalidation** — Delete `data/cache/imdb_candidates.json` after any change that adds or renames fields on `CandidateTitle`. The cache is not self-invalidating; a stale cache will silently use old schema.
+- **Candidate cache invalidation** — Raise `_CATALOGUE_VERSION` in `app/services/candidates.py` with any change to what the catalogue holds: fields on `CandidateTitle`, language rules, cast. Every server then drops its cache at the next startup, and the next forced or training run rebuilds it. Without that, a stale cache silently keeps the old titles.
+- **Cast from `title.principals`** — it has a row per character, not per person: `_build_person_dicts` counts an actor once per title, by `nconst`, because two people can share a name. Composers and cinematographers have one row each.
 - **Scored store invalidation** — After any change that affects scoring, start a run with `retrain=true`, or with `force=true` if the model stays the same. Do not delete `data/cache/scored_candidates.db` where people visit: without it there are no lists, and no cast on `/profile`, until a run has finished.
 - **Title descriptions and privacy** — `app/data/title_traits.csv.gz` covers every title above a public popularity bar. A description of a rated title below that bar belongs in `data/title_traits_extra.csv.gz`, which is git-ignored: this repository is public and the file would show what was rated.
 - **LightGBM threads** — keep `n_jobs=1` in `_fit_estimator`. With about 2,000 rows more threads only wait for each other: 50 trees took 0.1 s on one thread and 19 s on 16 on a busy machine.

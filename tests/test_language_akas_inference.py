@@ -4,8 +4,8 @@ Life Is Beautiful (tt0118799) used to read Japanese: its isOriginalTitle row has
 no region or language, Italy lists it under the original title with no explicit
 language, and the explicit-language rows are dubbed releases, Japan's in
 katakana, which scored +2 for "script matches language". Seven Samurai
-(tt0047478) must stay Japanese. Rules v2 also invalidate candidate caches built
-under the old rules, because cached titles keep their old language.
+(tt0047478) must stay Japanese. Candidate caches built by another version of the
+code are thrown away, because cached titles keep their old language.
 
 Each test streams a tiny gzipped akas fixture from tmp_path.
 """
@@ -168,7 +168,7 @@ def test_mostly_katakana():
 
 
 # ---------------------------------------------------------------------------
-# Cache invalidation when the rules change
+# Cache invalidation when the catalogue is built in another way
 # ---------------------------------------------------------------------------
 
 CACHE_ROW = {
@@ -189,26 +189,28 @@ def cache_dir(tmp_path, monkeypatch):
     return tmp_path
 
 
-def test_cache_from_before_the_rules_version_is_deleted(cache_dir):
+def test_cache_from_before_the_first_version_is_deleted(cache_dir):
     path = cand._cache_path()
-    path.write_text(json.dumps([CACHE_ROW]))  # no meta file: built by rules v1
+    path.write_text(json.dumps([CACHE_ROW]))  # no meta file
     assert cand.invalidate_stale_cache() is True
     assert not path.exists()
 
 
-def test_cache_saved_under_the_current_rules_is_kept(cache_dir):
+def test_cache_saved_by_the_current_version_is_kept(cache_dir):
     cand._save_cache([CACHE_ROW])
     meta = cache_dir / "imdb_candidates.meta.json"
-    assert json.loads(meta.read_text()) == {"lang_rules": cand._LANG_RULES_VERSION}
-    assert cand._LANG_RULES_VERSION == 3
+    assert json.loads(meta.read_text()) == {"version": cand._CATALOGUE_VERSION}
+    assert cand._CATALOGUE_VERSION == 4
     assert cand.invalidate_stale_cache() is False
     assert cand._cache_path().exists()
 
 
 @pytest.mark.parametrize(
-    "meta", ['{"lang_rules": 1}', '{"lang_rules": 2}', '{"lang_rules": "3"}', "not json", "[]"]
+    # Servers hold the first one until this version reaches them: it had actors twice.
+    "meta",
+    ['{"lang_rules": 3}', '{"version": 3}', '{"version": "4"}', "not json", "[]"],
 )
-def test_cache_with_another_or_unreadable_rules_version_is_deleted(cache_dir, meta):
+def test_cache_of_another_or_unreadable_version_is_deleted(cache_dir, meta):
     cand._save_cache([CACHE_ROW])
     meta_path = cache_dir / "imdb_candidates.meta.json"
     meta_path.write_text(meta)
