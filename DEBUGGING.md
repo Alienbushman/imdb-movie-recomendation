@@ -104,8 +104,8 @@ Min predicted score threshold: 6.50                  ← what threshold was used
 Recommendations built in 0.12s — 20 movies, 10 series, 10 animation
 ```
 
-If the filter log line is missing, the filters object was `None` — meaning the frontend sent no
-query params or the backend received them incorrectly.
+These lines come from a run. A filter changed on the page does not start one and writes only
+`POST /recommendations/filter — filters={...}`: what is missing between the braces did not arrive.
 
 ### Cache invalidation
 

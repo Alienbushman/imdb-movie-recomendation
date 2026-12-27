@@ -85,7 +85,7 @@ _RUN_REFUSED_RESPONSES: dict[int | str, dict] = {
 }
 _NOT_GENERATED_DETAIL = (
     "No scored results available. Recommendations have not been generated yet; "
-    "an operator has to run the pipeline first."
+    "the pipeline has to run first."
 )
 
 
@@ -535,10 +535,10 @@ def generate_recommendations(
     The pipeline executes four steps:
 
     1. **Ingest** — acquire ratings via IMDB URL fetch, local CSV, or prior upload
-    2. **Model** — load or train a LightGBM model that predicts your rating for any title,
-       using features like IMDb rating, genres, year, runtime, and vote count
-    3. **Candidates** — load unseen titles from the IMDB bulk datasets, filtered by
+    2. **Candidates** — load unseen titles from the IMDB bulk datasets, filtered by
        vote count, rating floor, and year floor (all configurable in `config.yaml`)
+    3. **Model** — load or train a LightGBM model that predicts your rating for any title,
+       using features like IMDb rating, genres, year, runtime, and vote count
     4. **Score & rank** — predict a score for each candidate and return the top-N
        per category
 

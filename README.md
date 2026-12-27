@@ -14,8 +14,8 @@ You have three options (choose one):
 - **CSV upload**: Export your ratings from IMDB and send the file to `POST /upload-watchlist`
 - **Manual placement**: Download the CSV from [IMDB ratings export](https://www.imdb.com/list/ratings/export) and place it at `data/watchlist.csv`
 
-The first two work for everyone who can open the app, unless you set an operator
-token (step 3). The app keeps one person's ratings: once it has some, it refuses
+The first two work for everyone who can open the app, unless you close it
+(step 3). The app keeps one person's ratings: once it has some, it refuses
 another person's.
 
 ### 2. Build and start
@@ -44,8 +44,9 @@ export IMDB_OPERATOR_TOKEN="$(python -c 'import secrets; print(secrets.token_url
 
 The bundled `docker-compose.yml` does not pass it through yet; add
 `IMDB_OPERATOR_TOKEN` to the `api` service's `environment` (for example in a
-`docker-compose.override.yml`). Send it as `X-Operator-Token: <token>` or
-`Authorization: Bearer <token>`. In the bundled frontend, open the page with
+`docker-compose.override.yml`). Then build again with `docker compose up --build`,
+because `config.yaml` is part of the image. Send the token as `X-Operator-Token: <token>`
+or `Authorization: Bearer <token>`. In the bundled frontend, open the page with
 `?operator` and paste it: the frontend keeps it in the browser's localStorage
 until you press Lock. What either setting means in full (status codes, the
 retrain cooldown) is in [docs/operator.md](docs/operator.md).
@@ -67,7 +68,7 @@ curl -X POST http://localhost:8562/api/v1/recommendations
 Or use the bundled frontend at http://localhost:9137: *Generate*, *Retrain Model*
 and *Data Source* are at the top.
 
-If you set an operator token, add `-H "X-Operator-Token: $IMDB_OPERATOR_TOKEN"` to
+If you closed the app in step 3, add `-H "X-Operator-Token: $IMDB_OPERATOR_TOKEN"` to
 both commands, and unlock the frontend with `?operator` as in step 3.
 
 ---
@@ -182,6 +183,7 @@ Edit `config.yaml` — no code changes needed:
 | `model` | `objective` | `rating` | What the model predicts: your rating. `lambdarank` and `regression` are the older objectives, for comparison |
 
 After changing `config.yaml`, restart the server and call `POST /recommendations?retrain=true`.
+In Docker the file is part of the image: build it again with `docker compose up --build`.
 
 ---
 
