@@ -178,6 +178,7 @@ export interface PersonTitleResult {
   runtime_mins: number | null
   genres: string[]
   predicted_score: number
+  language: string | null
   languages: string[]
   roles: string[]
   is_rated: boolean
@@ -346,7 +347,8 @@ export function toPersonCardItem(person: PersonTitleResult): CardDisplayItem {
     imdb_rating: person.imdb_rating,
     actors: [],
     director: null,
-    language: person.languages[0] ?? null,
+    // Not from `languages`: those are all the languages it was released in
+    language: person.language ?? null,
     imdb_id: person.imdb_id,
     imdb_url: `https://www.imdb.com/title/${person.imdb_id}`,
     num_votes: person.num_votes ?? 0,

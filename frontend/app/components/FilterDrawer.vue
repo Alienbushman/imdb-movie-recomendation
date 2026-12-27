@@ -6,7 +6,6 @@ import { usePersonStore } from '../stores/person'
 import {
   useFiltersStore,
   ALL_GENRES,
-  ALL_LANGUAGES,
   FILTER_DEFAULTS,
   YEAR_PRESETS,
   CURRENT_YEAR,
@@ -23,17 +22,17 @@ const { mobile } = useDisplay()
 const isSimilarPage = computed(() => route.path === '/similar')
 const isPersonPage = computed(() => route.path === '/person')
 
-// Search state for genre/language lists
-const genreSearch = ref('')
-const languageSearch = ref('')
+// Search state for genre/language lists; null after a click on the field's clear button
+const genreSearch = ref<string | null>('')
+const languageSearch = ref<string | null>('')
 
-const filteredGenres = computed(() =>
-  ALL_GENRES.filter(g => g.toLowerCase().includes(genreSearch.value.toLowerCase())),
-)
+function matching(names: string[], search: string | null): string[] {
+  const text = (search ?? '').toLowerCase()
+  return names.filter(name => name.toLowerCase().includes(text))
+}
 
-const filteredLanguages = computed(() =>
-  ALL_LANGUAGES.filter(l => l.toLowerCase().includes(languageSearch.value.toLowerCase())),
-)
+const filteredGenres = computed(() => matching(ALL_GENRES, genreSearch.value))
+const filteredLanguages = computed(() => matching(filters.offeredLanguages, languageSearch.value))
 
 // Genre chip: 3-state — neutral / include / exclude
 function getGenreState(genre: string): 'include' | 'exclude' | 'neutral' {

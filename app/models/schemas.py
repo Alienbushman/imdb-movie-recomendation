@@ -210,7 +210,14 @@ class PersonTitleResult(BaseModel):
     predicted_score: float
     explanation: list[str] = []
     similar_to: list[SimilarToRef] = []
-    languages: list[str] = []
+    language: str | None = Field(
+        default=None,
+        description="The language the title was made in, where known.",
+    )
+    languages: list[str] = Field(
+        default=[],
+        description="Languages the title was released in, by name, as far as known.",
+    )
     roles: list[str] = Field(
         description="The roles this person played on the title (e.g. ['director', 'writer'])."
     )

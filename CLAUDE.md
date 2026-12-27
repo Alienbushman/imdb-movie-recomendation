@@ -26,6 +26,7 @@ A personalized movie/series recommendation system that learns your taste from yo
 │       ├── second_opinion.py # Mixes in a language model's ratings from a local file, if any
 │       ├── features.py     # Feature engineering (genres, derived)
 │       ├── candidates.py   # IMDB dataset loading & caching
+│       ├── original_languages.py # The language a title was made in (docs/original_languages.md)
 │       ├── recommend.py    # Scoring, filtering, ranking, explanations
 │       ├── scored_store.py # SQLite persistence for scored candidates
 │       ├── dismissed.py    # Persistent dismiss list (JSON file)
@@ -33,7 +34,7 @@ A personalized movie/series recommendation system that learns your taste from yo
 │       ├── scrape.py       # Fetches IMDB ratings CSV from user URL
 │       ├── tmdb.py         # TMDB API integration (keywords; opt-in via TMDB_API_KEY)
 │       └── omdb.py         # OMDb API integration (critic scores; opt-in via OMDB_API_KEY)
-│   └── data/               # Shipped title description table
+│   └── data/               # Shipped tables: title descriptions, original languages
 ├── eval/                   # Offline evaluation: `uv run python -m eval.run_eval` (see its README)
 ├── frontend/               # Nuxt 4 + Vuetify 4 web UI
 ├── data/                   # Runtime data (not in image, Docker-mounted)
@@ -43,7 +44,7 @@ A personalized movie/series recommendation system that learns your taste from yo
 │   │   ├── title.ratings.tsv.gz     # IMDB vote count and average rating
 │   │   ├── title.principals.tsv.gz  # Cast/crew associations per title
 │   │   ├── name.basics.tsv.gz       # Person names for principal lookup
-│   │   ├── title.akas.tsv.gz        # Alternate titles/regions (language inference)
+│   │   ├── title.akas.tsv.gz        # Alternate titles/regions (release languages)
 │   │   └── title.crew.tsv.gz        # Director and writer IDs per title
 │   ├── cache/              # Processed candidates JSON + scored SQLite DB
 │   ├── taste_model.pkl     # Trained model
@@ -246,6 +247,7 @@ A subtask is complete when **all** of the following are true:
 - **Cast from `title.principals`** — it has a row per character, not per person: `_build_person_dicts` counts an actor once per title, by `nconst`, because two people can share a name. Composers and cinematographers have one row each.
 - **Scored store invalidation** — After any change that affects scoring, start a run with `retrain=true`, or with `force=true` if the model stays the same. Do not delete `data/cache/scored_candidates.db` where people visit: without it there are no lists, and no cast on `/profile`, until a run has finished.
 - **Title descriptions and privacy** — `app/data/title_traits.csv.gz` covers every title above a public popularity bar. A description of a rated title below that bar belongs in `data/title_traits_extra.csv.gz`, which is git-ignored: this repository is public and the file would show what was rated.
+- **Original languages and privacy** — `app/data/original_languages.csv.gz` holds every film and series that had 100 votes in April 2026 (`docs/original_languages.md`). Never add a title because it was rated: this repository is public. Unrated titles outside the table are guessed at every rebuild of the catalogue, and keep that language when they are rated. `RatedTitle.language` stays empty on purpose: the model was trained without it.
 - **LightGBM threads** — keep `n_jobs=1` in `_fit_estimator`. With about 2,000 rows more threads only wait for each other: 50 trees took 0.1 s on one thread and 19 s on 16 on a busy machine.
 - **Feature array ordering** — `feature_vector_to_array()` must produce columns in the exact same order for both training and inference. Any new field added to `FeatureVector` must appear in both `features_to_dataframe()` and `feature_vector_to_array()`, and the model must be retrained before predictions are valid.
 - **N806 lint warnings in model.py** — The 5 `N806` warnings (uppercase `X` variable) are intentional ML convention. Do not rename them or add `# noqa` elsewhere to suppress new warnings.

@@ -41,7 +41,7 @@ const sortOptions = [
 ]
 
 const filteredResults = computed<PersonTitleResult[]>(() => {
-  let results = person.personResults?.results ?? []
+  let results = (person.personResults?.results ?? []).filter(filters.allows)
   if (seenFilter.value === 'unseen') {
     results = results.filter(r => !r.is_rated)
   } else if (seenFilter.value === 'seen') {

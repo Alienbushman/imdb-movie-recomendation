@@ -33,6 +33,7 @@ from pathlib import Path
 
 from app.core.config import PROJECT_ROOT, get_settings
 from app.models.schemas import CandidateTitle, RecommendationFilters
+from app.services import original_languages
 
 logger = logging.getLogger(__name__)
 
@@ -220,7 +221,8 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
             genres       TEXT NOT NULL DEFAULT '[]',
             languages    TEXT NOT NULL DEFAULT '[]',
             user_rating  REAL,
-            directors    TEXT
+            directors    TEXT,
+            language     TEXT
         )
     """)
     # Additive migration for existing people databases missing count columns
@@ -241,6 +243,7 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
         ("languages", "TEXT NOT NULL DEFAULT '[]'"),
         ("user_rating", "REAL"),
         ("directors", "TEXT"),
+        ("language", "TEXT"),
     ]:
         try:
             conn.execute(f"ALTER TABLE rated_titles ADD COLUMN {col} {ddl}")
@@ -904,11 +907,14 @@ def query_titles_by_person(
 
         sc_where_clause = " AND ".join(sc_where)
         rt_where_clause = " AND ".join(rt_where)
+        # Until the next run, the database may be one from before this column
+        rated_columns = {row["name"] for row in conn.execute("PRAGMA table_info(rated_titles)")}
+        rated_language = "rt.language" if "language" in rated_columns else "NULL"
 
         union_sql = f"""
             SELECT sc.imdb_id, sc.title, sc.year, sc.title_type,
                    sc.imdb_rating, sc.num_votes, sc.runtime_mins,
-                   sc.genres, sc.languages,
+                   sc.genres, sc.language, sc.languages,
                    sc.predicted_score, 0 AS is_rated,
                    GROUP_CONCAT(DISTINCT tp.role) AS roles_csv
             FROM scored_candidates sc
@@ -920,7 +926,7 @@ def query_titles_by_person(
 
             SELECT rt.imdb_id, rt.title, rt.year, rt.title_type,
                    rt.imdb_rating, rt.num_votes, rt.runtime_mins,
-                   rt.genres, rt.languages,
+                   rt.genres, {rated_language} AS language, rt.languages,
                    rt.user_rating AS predicted_score, 1 AS is_rated,
                    GROUP_CONCAT(DISTINCT tp.role) AS roles_csv
             FROM rated_titles rt
@@ -998,7 +1004,14 @@ def write_rated_titles(titles: list, path: Path | None = None) -> None:
     Clears and repopulates on every pipeline run so the table always reflects
     the current watchlist. Titles are searchable across server restarts without
     requiring a full pipeline re-run. Writes to the live DB, or to the one at ``path``.
+
+    The ratings come without languages. The column ``language`` has them from the table in
+    original_languages.py, for people's pages and the profile; ``load_rated_titles`` leaves them
+    out, because the taste model has never known them. A title that is not in the table keeps the
+    language guessed for it while it was unrated.
     """
+    ids = [t.imdb_id for t in titles]
+    language_by_id = _stored_languages(ids) | original_languages.names(ids)
     conn = _connect(path)
     try:
         _ensure_schema(conn)
@@ -1006,8 +1019,8 @@ def write_rated_titles(titles: list, path: Path | None = None) -> None:
         conn.executemany(
             "INSERT OR REPLACE INTO rated_titles "
             "(imdb_id, title, year, title_type, imdb_rating, num_votes, runtime_mins, "
-            "genres, languages, user_rating, directors) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            "genres, languages, user_rating, directors, language) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
             [
                 (
                     t.imdb_id,
@@ -1021,6 +1034,7 @@ def write_rated_titles(titles: list, path: Path | None = None) -> None:
                     json.dumps([t.language] if t.language else []),
                     float(t.user_rating),
                     json.dumps(t.directors),
+                    t.language or language_by_id.get(t.imdb_id),
                 )
                 for t in titles
             ],
@@ -1088,6 +1102,42 @@ def load_rated_titles() -> list:
             continue
     logger.info("Loaded %d rated titles from DB for similarity computation", len(titles))
     return titles
+
+
+def _stored_languages(imdb_ids: list[str]) -> dict[str, str]:
+    """The languages of these titles in the live database, as rated or as unrated titles."""
+    found: dict[str, str] = {}
+    if not _db_path().exists():
+        return found
+    try:
+        with closing(_connect()) as conn:
+            for table in ("rated_titles", "scored_candidates"):
+                found |= conn.execute(
+                    f"SELECT imdb_id, language FROM {table} WHERE language IS NOT NULL "
+                    "AND imdb_id IN (SELECT value FROM json_each(?))",
+                    (json.dumps(imdb_ids),),
+                ).fetchall()
+                if not found:
+                    # A version that did not know the languages of rated titles wrote this
+                    # database. Those it has for unrated titles are often wrong.
+                    break
+    except sqlite3.DatabaseError as e:
+        logger.warning("Could not read the stored languages: %s", e)
+    return found
+
+
+def load_rated_languages() -> list[str]:
+    """The language of every rated title that has one, as the last run stored them."""
+    if not _db_path().exists():
+        return []
+    conn = _connect()
+    try:
+        rows = conn.execute("SELECT language FROM rated_titles WHERE language IS NOT NULL")
+        return [row["language"] for row in rows]
+    except sqlite3.DatabaseError:  # written before there was such a column
+        return []
+    finally:
+        conn.close()
 
 
 def load_crew(imdb_ids: list[str]) -> dict[str, dict[str, list[str]]]:

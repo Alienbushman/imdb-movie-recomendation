@@ -17,13 +17,17 @@ export const ALL_GENRES = [
   'Short', 'Sport', 'Thriller', 'War', 'Western',
 ]
 
-
+// Every language with 20 titles or more that have 1,000 votes. The names are those of
+// LANGUAGE_NAMES in app/services/original_languages.py.
 export const ALL_LANGUAGES = [
   'English', 'French', 'German', 'Spanish', 'Italian', 'Portuguese',
   'Japanese', 'Korean', 'Chinese', 'Hindi', 'Russian', 'Arabic',
   'Swedish', 'Danish', 'Norwegian', 'Finnish', 'Dutch', 'Polish',
   'Czech', 'Hungarian', 'Turkish', 'Thai', 'Hebrew', 'Persian',
   'Greek', 'Romanian', 'Ukrainian', 'Indonesian', 'Vietnamese',
+  'Telugu', 'Tamil', 'Malayalam', 'Serbo-Croatian', 'Bengali', 'Kannada',
+  'Marathi', 'Urdu', 'Filipino', 'Icelandic', 'Bulgarian', 'Gujarati',
+  'Georgian', 'Estonian', 'Lithuanian', 'Nepali', 'Catalan', 'Punjabi',
 ]
 
 export const CURRENT_YEAR = new Date().getFullYear()
@@ -57,6 +61,12 @@ export const useFiltersStore = defineStore('filters', () => {
   const minVoteCount = ref<number>(FILTER_DEFAULTS.minVoteCount)
 
   const drawerOpen = ref<boolean>(false)
+
+  // A click on a card can pick a language that is not in the list. It needs a chip as well, or
+  // only a reset of all filters would switch it off again.
+  const offeredLanguages = computed(() => [
+    ...new Set([...ALL_LANGUAGES, ...selectedLanguages.value, ...excludedLanguages.value]),
+  ])
 
   const runtimeRange = computed({
     get: () => [minRuntime.value, maxRuntime.value] as [number, number],
@@ -105,7 +115,17 @@ export const useFiltersStore = defineStore('filters', () => {
     return result
   }
 
+  // For a list that the page filters itself, by the rules of the server.
+  function allows(title: { genres: string[], language: string | null }): boolean {
+    const passes = (names: string[], selected: string[], excluded: string[]) =>
+      (!selected.length || names.some(name => selected.includes(name)))
+      && !names.some(name => excluded.includes(name))
+    return passes(title.genres, selectedGenres.value, excludedGenres.value)
+      && passes(title.language ? [title.language] : [], selectedLanguages.value, excludedLanguages.value)
+  }
+
   function addExcludedGenre(genre: string) {
+    selectedGenres.value = selectedGenres.value.filter(g => g !== genre)
     if (!excludedGenres.value.includes(genre)) {
       excludedGenres.value.push(genre)
       console.log('[filters] excluded genre added:', genre, '| all excluded:', excludedGenres.value)
@@ -118,6 +138,7 @@ export const useFiltersStore = defineStore('filters', () => {
   }
 
   function addSelectedLanguage(language: string) {
+    excludedLanguages.value = excludedLanguages.value.filter(l => l !== language)
     if (!selectedLanguages.value.includes(language)) {
       selectedLanguages.value.push(language)
       console.log('[filters] selected language added:', language, '| all selected:', selectedLanguages.value)
@@ -211,6 +232,7 @@ export const useFiltersStore = defineStore('filters', () => {
     excludedGenres,
     selectedLanguages,
     excludedLanguages,
+    offeredLanguages,
     minImdbRating,
     minRuntime,
     maxRuntime,
@@ -222,6 +244,7 @@ export const useFiltersStore = defineStore('filters', () => {
     minVoteCount,
     drawerOpen,
     buildFilters,
+    allows,
     addExcludedGenre,
     removeExcludedGenre,
     addSelectedLanguage,

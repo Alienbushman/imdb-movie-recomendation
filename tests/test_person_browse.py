@@ -7,6 +7,7 @@ watchlist and therefore only appear in rated_titles, not scored_candidates.
 """
 
 import sqlite3
+from contextlib import closing
 from unittest.mock import patch
 
 import pytest
@@ -14,6 +15,8 @@ import pytest
 from app.models.schemas import CandidateTitle, RatedTitle
 from app.services.scored_store import (
     _ensure_schema,
+    load_rated_languages,
+    load_rated_titles,
     query_titles_by_person,
     save_scored,
     search_people,
@@ -52,7 +55,7 @@ def _make_rated(
     imdb_rating: float = 8.0,
     num_votes: int = 100_000,
     runtime_mins: int = 120,
-    language: str = "English",
+    language: str | None = "English",
     directors: list[str] | None = None,
     writers: list[str] | None = None,
 ) -> RatedTitle:
@@ -311,6 +314,100 @@ def test_union_results_include_display_columns(isolated_db):
     assert '"Drama"' in row["genres"]
     assert '"English"' in row["languages"]
     assert row["roles_csv"] == "director"
+
+
+# ---------------------------------------------------------------------------
+# The language on the cards
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture()
+def indian_films(isolated_db):
+    """A rated and an unrated Hindi film by the same director, as a run stores them."""
+    rated = [_make_rated("tt1187043", "3 Idiots", language=None, directors=["R. Hirani"])]
+    unrated = _make_candidate("tt2338151", "PK", directors=["R. Hirani"])
+    unrated.language, unrated.languages = "Hindi", ["Bulgarian", "English", "Hindi"]
+    with patch("app.services.original_languages.load", return_value={"tt1187043": "hi"}):
+        write_rated_titles(rated)
+    save_scored([(unrated, 7.5)])
+    _index_people_like_pipeline(rated, [(unrated, 7.5)])
+    return isolated_db
+
+
+def _cards(name: str) -> dict[str, dict]:
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from app.api.routes import router
+
+    app = FastAPI()
+    app.include_router(router, prefix="/api/v1")
+    # Nothing is dismissed or known to be seen, whatever this computer has in data/
+    with (
+        patch("app.api.routes.get_dismissed_ids", return_value=set()),
+        patch("app.services.ingest.load_seen_ledger", return_value=set()),
+    ):
+        response = TestClient(app).get(f"/api/v1/people/{name}")
+    assert response.status_code == 200
+    return {card["title"]: card for card in response.json()["results"]}
+
+
+def test_cards_name_the_original_language(indian_films):
+    """They showed the first of all release languages by alphabet, so mostly Bulgarian."""
+    cards = _cards("r. hirani")
+    assert {title: card["language"] for title, card in cards.items()} == {
+        "PK": "Hindi",
+        "3 Idiots": "Hindi",  # the ratings have no languages: this one is from the table
+    }
+    assert cards["PK"]["languages"] == ["Bulgarian", "English", "Hindi"]
+
+
+def test_a_database_from_before_the_language_column_still_answers(indian_films):
+    """Between an update and the next run, the server has the database of the version before."""
+    conn = sqlite3.connect(str(indian_films))
+    conn.execute("ALTER TABLE rated_titles DROP COLUMN language")
+    conn.commit()
+    conn.close()
+    cards = _cards("r. hirani")
+    assert {title: card["language"] for title, card in cards.items()} == {
+        "PK": "Hindi",
+        "3 Idiots": None,
+    }
+    assert load_rated_languages() == []
+
+
+def test_a_title_outside_the_table_keeps_its_guessed_language_when_it_is_rated(indian_films):
+    """PK stands for a new film: its language was guessed from its people while it was unrated."""
+    both = [
+        _make_rated("tt1187043", "3 Idiots", language=None),
+        _make_rated("tt2338151", "PK", language=None),
+    ]
+
+    def store_ratings():
+        with patch("app.services.original_languages.load", return_value={"tt1187043": "hi"}):
+            write_rated_titles(both)
+        return load_rated_languages()
+
+    def change(statement):
+        with closing(sqlite3.connect(indian_films)) as conn, conn:
+            conn.execute(statement)
+
+    assert store_ratings() == ["Hindi", "Hindi"]
+    change("DELETE FROM scored_candidates")  # once rated, it is no candidate any more
+    assert store_ratings() == ["Hindi", "Hindi"]
+
+    # The version before had wrong languages for unrated titles, and none for rated ones
+    unrated = _make_candidate("tt2338151", "PK")
+    unrated.language = "English"
+    save_scored([(unrated, 7.5)])
+    change("UPDATE rated_titles SET language = NULL")
+    assert store_ratings() == ["Hindi"]
+
+
+def test_the_languages_of_rated_titles_stay_out_of_the_model(indian_films):
+    """The model was trained without them, and must see the same after a restart."""
+    assert load_rated_languages() == ["Hindi"]
+    assert [title.language for title in load_rated_titles()] == [None]
 
 
 # ---------------------------------------------------------------------------

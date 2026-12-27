@@ -4,12 +4,13 @@ Covers:
 - _person_stats: aggregation, min_count filter, top-n, sorting
 - _genre_stats: multi-genre titles, sorted by mean_rating
 - _decade_stats: year bucketing, chronological order, missing year skipped
-- _language_stats: top-n, None language skipped
+- _language_stats: top-n
 - _runtime_histogram: bucket placement, None runtime skipped
 - _rating_distribution: all 1-10 keys present, zero-fill
 - build_taste_profile: empty input, rated_count, genres, health footer
 - API GET /profile: 200, correct schema
 """
+
 from __future__ import annotations
 
 from unittest.mock import MagicMock, patch
@@ -188,26 +189,24 @@ class TestDecadeStats:
 
 
 class TestLanguageStats:
-    def _call(self, titles, top_n=10):
+    def _call(self, languages, top_n=10):
         from app.services.profile import _language_stats
 
-        return _language_stats(titles, top_n=top_n)
+        return _language_stats(languages, top_n=top_n)
 
     def test_counts_languages(self):
-        titles = [_rt(language="English"), _rt(language="English"), _rt(language="French")]
-        stats = self._call(titles)
-        en = next(s for s in stats if s.language == "English")
-        assert en.count == 2
-
-    def test_none_language_skipped(self):
-        titles = [_rt(language=None), _rt(language="English")]
-        stats = self._call(titles)
-        assert all(s.language is not None for s in stats)
+        stats = self._call(["English", "French", "English"])
+        assert [(s.language, s.count) for s in stats] == [("English", 2), ("French", 1)]
 
     def test_top_n_respected(self):
-        titles = [_rt(language=f"Lang{i}") for i in range(20)]
-        stats = self._call(titles, top_n=5)
-        assert len(stats) <= 5
+        stats = self._call([f"Lang{i}" for i in range(20)], top_n=5)
+        assert len(stats) == 5
+
+    def test_none_language_skipped(self):
+        from app.services.profile import build_taste_profile
+
+        profile = build_taste_profile([_rt(language=None), _rt(language="English")])
+        assert [(s.language, s.count) for s in profile.language_distribution] == [("English", 1)]
 
 
 # ---------------------------------------------------------------------------
@@ -330,9 +329,7 @@ class TestBuildTasteProfile:
     def test_director_stats_populated_from_titles(self):
         from app.services.profile import build_taste_profile
 
-        titles = [
-            _rt(imdb_id=f"tt{i:07d}", directors=["Kubrick"]) for i in range(3)
-        ]
+        titles = [_rt(imdb_id=f"tt{i:07d}", directors=["Kubrick"]) for i in range(3)]
         result = build_taste_profile(titles)
         directors = [d.name for d in result.top_directors]
         assert "Kubrick" in directors
@@ -515,6 +512,18 @@ class TestCastAndCrew:
         assert body["top_cinematographers"] == [{"name": "Bo", "mean_rating": 7.5, "count": 2}]
         assert body["top_writers"] == [{"name": "Wes", "mean_rating": 8.0, "count": 2}]
         assert body["top_directors"] == [{"name": "Dee", "mean_rating": 7.5, "count": 2}]
+
+    def test_the_languages_come_from_the_last_run(self, get_profile, monkeypatch):
+        """The ratings have none, so this part of the page used to be empty."""
+        from app.services import original_languages
+        from app.services.ingest import load_watchlist
+        from app.services.scored_store import write_rated_titles
+
+        assert get_profile()["language_distribution"] == []  # no run yet
+        table = {"tt1": "ko", "tt2": "ko", "tt3": original_languages.NO_SPEECH}
+        monkeypatch.setattr(original_languages, "load", lambda: table)
+        write_rated_titles(load_watchlist())
+        assert get_profile()["language_distribution"] == [{"language": "Korean", "count": 2}]
 
     def test_the_first_list_request_changes_nothing(self, get_profile, tmp_path, monkeypatch):
         """After a restart it loads the rated titles from the database. Their directors were

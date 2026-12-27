@@ -318,3 +318,18 @@ class TestCast:
         (cached,), rated_actors, *_ = cand.load_candidates_from_datasets({"tt2"})
         assert (cached.actors, rated_actors) == (THREE, None)
         assert cand.load_crew_for_rated_titles(["tt2"])[0] == {"tt2": THREE}
+
+    @pytest.mark.parametrize(
+        ("table", "language", "is_anime"),
+        [
+            ({"tt1": "it", "tt2": "ja"}, "Italian", False),
+            ({"tt2": "ja"}, "Japanese", True),  # new, by people who worked in Japanese
+        ],
+    )
+    def test_the_language_comes_from_the_table_or_else_from_the_people(
+        self, imdb_files, monkeypatch, table, language, is_anime
+    ):
+        monkeypatch.setattr(cand.original_languages, "load", lambda: table)
+        (unrated,), *_ = cand.load_candidates_from_datasets({"tt2"})
+        assert (unrated.imdb_id, unrated.language) == ("tt1", language)
+        assert unrated.is_anime == is_anime, "animated, so anime if it is in Japanese"

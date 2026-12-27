@@ -33,7 +33,6 @@ import csv
 import gc
 import json
 import logging
-import re
 import subprocess
 import time
 from pathlib import Path
@@ -42,6 +41,8 @@ import pandas as pd
 
 from app.core.config import PROJECT_ROOT, get_settings
 from app.models.schemas import CandidateTitle
+from app.services import original_languages
+from app.services.original_languages import LANGUAGE_NAMES, guess, simplified
 
 logger = logging.getLogger(__name__)
 
@@ -56,103 +57,19 @@ DATASET_URLS = {
 
 ANIME_LIST_URL = "https://raw.githubusercontent.com/Fribb/anime-lists/master/anime-list-mini.json"
 
-# BCP 47 language codes / IMDB region codes → human-readable language names
-_LANG_CODE_TO_NAME: dict[str, str] = {
-    "en": "English",
-    "fr": "French",
-    "de": "German",
-    "es": "Spanish",
-    "it": "Italian",
-    "pt": "Portuguese",
-    "ja": "Japanese",
-    "ko": "Korean",
-    "zh": "Chinese",
-    "hi": "Hindi",
-    "ru": "Russian",
-    "ar": "Arabic",
-    "sv": "Swedish",
-    "da": "Danish",
-    "no": "Norwegian",
-    "fi": "Finnish",
-    "nl": "Dutch",
-    "pl": "Polish",
-    "cs": "Czech",
-    "hu": "Hungarian",
-    "tr": "Turkish",
-    "th": "Thai",
-    "he": "Hebrew",
-    "fa": "Persian",
-    "uk": "Ukrainian",
-    "ro": "Romanian",
-    "el": "Greek",
-    "bg": "Bulgarian",
-    "hr": "Croatian",
-    "sr": "Serbian",
-    "sk": "Slovak",
-    "sl": "Slovenian",
-    "lt": "Lithuanian",
-    "lv": "Latvian",
-    "et": "Estonian",
-    "vi": "Vietnamese",
-    "id": "Indonesian",
-    "ms": "Malay",
-    "tl": "Filipino",
-    "ta": "Tamil",
-    "te": "Telugu",
-    "bn": "Bengali",
-    "ml": "Malayalam",
-    "kn": "Kannada",
-    "mr": "Marathi",
-    "pa": "Punjabi",
-    "gu": "Gujarati",
-    "ur": "Urdu",
-    "ne": "Nepali",
-    "si": "Sinhala",
-    "my": "Burmese",
-    "km": "Khmer",
-    "ka": "Georgian",
-    "hy": "Armenian",
-    "az": "Azerbaijani",
-    "uz": "Uzbek",
-    "kk": "Kazakh",
-    "mn": "Mongolian",
-    "sw": "Swahili",
-    "am": "Amharic",
-    "yo": "Yoruba",
-    "ig": "Igbo",
-    "zu": "Zulu",
-    "af": "Afrikaans",
-    "ca": "Catalan",
-    "gl": "Galician",
-    "eu": "Basque",
-    "cy": "Welsh",
-    "ga": "Irish",
-    "is": "Icelandic",
-    "lb": "Luxembourgish",
-    "mt": "Maltese",
-    "sq": "Albanian",
-    "mk": "Macedonian",
-    "bs": "Bosnian",
-    "cnr": "Montenegrin",
-    "cmn": "Chinese",
-    "yue": "Cantonese",
-    "nb": "Norwegian",
-    "nn": "Norwegian",
-}
-
+# The language of a release, where IMDb's files name the country alone. Not complete, and countries
+# that release films in several languages are left out on purpose: India, Belgium, Switzerland,
+# Canada, the Emirates.
 _REGION_TO_LANG: dict[str, str] = {
     "US": "English",
     "GB": "English",
     "AU": "English",
-    "CA": "English",
     "NZ": "English",
     "IE": "English",
     "ZA": "English",
     "FR": "French",
-    "BE": "French",
     "DE": "German",
     "AT": "German",
-    "CH": "German",
     "ES": "Spanish",
     "MX": "Spanish",
     "AR": "Spanish",
@@ -168,7 +85,6 @@ _REGION_TO_LANG: dict[str, str] = {
     "CN": "Chinese",
     "TW": "Chinese",
     "HK": "Chinese",
-    "IN": "Hindi",
     "RU": "Russian",
     "TR": "Turkish",
     "SE": "Swedish",
@@ -184,7 +100,6 @@ _REGION_TO_LANG: dict[str, str] = {
     "IR": "Persian",
     "EG": "Arabic",
     "SA": "Arabic",
-    "AE": "Arabic",
     "GR": "Greek",
     "RO": "Romanian",
     "UA": "Ukrainian",
@@ -195,39 +110,13 @@ _REGION_TO_LANG: dict[str, str] = {
     "XWW": "English",
 }
 
-_AMBIGUOUS_REGIONS: frozenset[str] = frozenset(
-    {
-        "IN",  # Hindi, Tamil, Telugu, Malayalam, Kannada, ...
-        "BE",  # French and Dutch (Flemish)
-        "CH",  # German, French, Italian
-        "CA",  # English and French
-        "NG",  # Hausa, Yoruba, Igbo, English, ...
-        "ZW",  # Shona, Ndebele, English, ...
-        "AE",  # lists most foreign films under their original title, not in Arabic
-    }
-)
-
-# Region codes that map to English and should be excluded when inferring a title's
-# original language from isOriginalTitle=1 rows (XWW = worldwide release).
-_ENGLISH_REGIONS: frozenset[str] = frozenset(
-    {
-        "US",
-        "GB",
-        "AU",
-        "CA",
-        "NZ",
-        "IE",
-        "ZA",
-        "XWW",
-    }
-)
-
 # Version of the catalogue as this module builds it. Recorded in imdb_candidates.meta.json
 # by _save_cache; invalidate_stale_cache() drops a candidate cache recorded under any other
 # version (or none), because cached titles stay what they were when the cache was built.
 # Versions 1 to 3 counted changes to the languages alone, under the name "lang_rules".
 # Version 4: an actor with several characters takes one of a title's three places.
-_CATALOGUE_VERSION = 4
+# Version 5: the original languages come from a table (original_languages.py).
+_CATALOGUE_VERSION = 5
 _CACHE_META_NAME = "imdb_candidates.meta.json"
 
 # Rows per chunk when streaming large TSV files. 500K rows keeps each chunk
@@ -597,6 +486,22 @@ def _collect_principal_rows(principals_path: Path, title_ids: set[str]) -> pd.Da
     return result
 
 
+def _everyone(
+    directors: dict[str, list[str]], writers: dict[str, list[str]], principals: pd.DataFrame
+) -> pd.DataFrame:
+    """One table of who worked on which title (``tconst``, ``nconst``), repeats included."""
+    crew = [
+        (tid, person)
+        for credits in (directors, writers)
+        for tid in credits
+        for person in credits[tid]
+    ]
+    return pd.concat(
+        [pd.DataFrame(crew, columns=["tconst", "nconst"]), principals[["tconst", "nconst"]]],
+        ignore_index=True,
+    )
+
+
 def _load_name_lookup_for_nconsts(names_path: Path, nconsts: set[str]) -> dict[str, str]:
     """Stream name.basics in chunks, returning only names for the requested nconsts.
 
@@ -679,294 +584,76 @@ def _resolve_names(raw: dict[str, list[str]], name_lookup: dict[str, str]) -> di
     return resolved
 
 
-_SCRIPT_RANGES: list[tuple[int, int, str]] = [
-    # (start_codepoint, end_codepoint, language)
-    (0x3040, 0x30FF, "Japanese"),  # Hiragana + Katakana
-    (0x31F0, 0x31FF, "Japanese"),  # Katakana phonetic extensions
-    (0xAC00, 0xD7AF, "Korean"),  # Hangul syllables
-    (0x1100, 0x11FF, "Korean"),  # Hangul jamo
-    (0x0600, 0x06FF, "Arabic"),  # Arabic
-    (0x0750, 0x077F, "Arabic"),  # Arabic supplement
-    (0x0E00, 0x0E7F, "Thai"),  # Thai
-    (0x0590, 0x05FF, "Hebrew"),  # Hebrew
-]
-
-
-def _detect_script_language(title: str) -> str | None:
-    """Return a language name if the title contains characters from an
-    unambiguous non-Latin script (Japanese kana, Korean hangul, Arabic,
-    Thai, Hebrew). Returns None for Latin, Cyrillic, or CJK-only titles."""
-    for char in title:
-        cp = ord(char)
-        for start, end, lang in _SCRIPT_RANGES:
-            if start <= cp <= end:
-                return lang
-    return None
-
-
-def _norm_title(title: object) -> str:
-    """Casefolded title with punctuation, spacing and underscores removed."""
-    return re.sub(r"[\W_]+", "", title.casefold()) if isinstance(title, str) else ""
-
-
-def _probably_non_english(original: str | None, primary: str | None) -> bool:
-    """The gate for steps 2b and 3: a non-ASCII original title, or an original
-    title that differs from the primary (English) title, ignoring case."""
-    original = original or ""
-    primary = primary or ""
-    return any(ord(c) > 127 for c in original) or bool(
-        original and primary and original.lower() != primary.lower()
-    )
-
-
-def _mostly_katakana(title: object) -> bool:
-    """Whether at least half of the title's kana and CJK characters are katakana.
-
-    Such a Japanese release title is usually a transliteration of a foreign
-    title (tt0118799 Life Is Beautiful is listed in JP in katakana), so it is
-    evidence of a Japanese release, not of Japanese production.
-    """
-    if not isinstance(title, str):
-        return False
-    cjk = [c for c in title if 0x3040 <= ord(c) <= 0x30FF or 0x4E00 <= ord(c) <= 0x9FFF]
-    katakana = [c for c in cjk if 0x30A0 <= ord(c) <= 0x30FF]
-    return bool(cjk) and len(katakana) / len(cjk) >= 0.5
-
-
 def _load_language_data(
     title_ids: set[str],
     original_titles: dict[str, str] | None = None,
-    primary_titles: dict[str, str] | None = None,
+    known: dict[str, str] | None = None,
+    people: dict[str, dict[str, float]] | None = None,
 ) -> tuple[dict[str, str], dict[str, str], dict[str, list[str]]]:
-    """Load the original language and country code for titles from title.akas.
+    """Name the original language, the country and the release languages of titles.
 
-    Streams in chunks to avoid holding the full ~2 GB uncompressed file in memory.
+    The original language comes from ``known``, the table in original_languages.py. Titles it does
+    not have get the best guess from ``people`` (see ``original_languages.of_people``) and from the
+    releases in title.akas, which is streamed in chunks: it is about 2 GB uncompressed.
 
     Returns (lang_by_title, country_by_title, all_langs_by_title).
     """
-    settings = get_settings()
-    akas_path = PROJECT_ROOT / settings.imdb_datasets.title_akas
+    t0 = time.perf_counter()
+    known = known or {}
+    codes = {tid: known[tid] for tid in title_ids if tid in known}
+    unknown = title_ids - codes.keys()
+    original = {tid: simplified((original_titles or {}).get(tid)) for tid in unknown}
 
-    if not akas_path.exists():
+    akas_path = PROJECT_ROOT / get_settings().imdb_datasets.title_akas
+    country_by_title: dict[str, str] = {}
+    released_in: dict[str, set[str]] = {}
+    releases: list[tuple[str, str, bool]] = []
+    if akas_path.exists():
+        logger.info("Streaming title.akas for language data (%s)", akas_path)
+        for chunk in pd.read_csv(
+            akas_path,
+            sep="\t",
+            na_values="\\N",
+            quoting=csv.QUOTE_NONE,
+            dtype=str,
+            usecols=["titleId", "region", "language", "isOriginalTitle", "title"],
+            chunksize=_CHUNK_SIZE,
+        ):
+            rows = chunk[chunk["titleId"].isin(title_ids)]
+            is_original = rows["isOriginalTitle"] == "1"
+            countries = rows[is_original & rows["region"].notna()]
+            for tid, region in zip(countries["titleId"], countries["region"]):
+                country_by_title.setdefault(tid, region)
+
+            # An explicit language code counts more than the country
+            language = rows["language"].map(LANGUAGE_NAMES)
+            language = language.fillna(rows["region"].map(_REGION_TO_LANG))
+            named = pd.DataFrame({"tid": rows["titleId"], "language": language}).dropna()
+            for tid, name in named.drop_duplicates().itertuples(index=False):
+                released_in.setdefault(tid, set()).add(name)
+
+            listed = rows[~is_original & rows["region"].notna() & rows["titleId"].isin(unknown)]
+            for tid, region, title in zip(listed["titleId"], listed["region"], listed["title"]):
+                releases.append((tid, region, simplified(title) == original[tid]))
+    else:
         logger.warning(
-            "title.akas not found — language info unavailable. "
+            "title.akas not found — titles outside the language table are judged by their people. "
             "Run POST /api/v1/download-datasets to fetch it."
         )
-        return {}, {}, {}
 
-    t0 = time.perf_counter()
-    logger.info("Streaming title.akas for language data (%s)", akas_path)
-
-    relevant: list[pd.DataFrame] = []
-    for chunk in pd.read_csv(
-        akas_path,
-        sep="\t",
-        na_values="\\N",
-        quoting=csv.QUOTE_NONE,
-        dtype={
-            "titleId": str,
-            "region": str,
-            "language": str,
-            "isOriginalTitle": str,
-            "title": str,
-        },
-        usecols=["titleId", "region", "language", "isOriginalTitle", "title"],
-        chunksize=_CHUNK_SIZE,
-    ):
-        filtered = chunk[chunk["titleId"].isin(title_ids)]
-        if not filtered.empty:
-            relevant.append(filtered)
-
-    if not relevant:
-        return {}, {}, {}
-
-    akas = pd.concat(relevant, ignore_index=True)
-    del relevant
-    gc.collect()
-
-    # Country code: from isOriginalTitle == "1" rows with a region
-    originals = akas[akas["isOriginalTitle"] == "1"].dropna(subset=["region"])
-    country_by_title: dict[str, str] = originals.groupby("titleId")["region"].first().to_dict()
-
-    # Language: prefer explicit language code over region mapping, prefer original rows
-    akas["_lang"] = akas["language"].map(_LANG_CODE_TO_NAME)
-    akas["_region_lang"] = akas["region"].map(_REGION_TO_LANG)
-    akas.loc[akas["region"].isin(_AMBIGUOUS_REGIONS), "_region_lang"] = None
-    akas["_resolved"] = akas["_lang"].fillna(akas["_region_lang"])
-    akas = akas.dropna(subset=["_resolved"])
-    akas["_is_orig"] = (akas["isOriginalTitle"] == "1").astype(int)
-
-    # Step 1: explicit BCP-47 language code from isOriginalTitle=1 rows (most reliable)
-    lang_by_title: dict[str, str] = (
-        akas[(akas["_is_orig"] == 1) & akas["_lang"].notna()]
-        .groupby("titleId")["_lang"]
-        .agg(lambda s: s.mode().iloc[0])
-        .to_dict()
-    )
-
-    # Step 2: non-English, non-ambiguous region from isOriginalTitle=1 rows
-    # (_region_lang is already None for _AMBIGUOUS_REGIONS due to the mask above)
-    remaining = title_ids - lang_by_title.keys()
-    if remaining:
-        step2 = (
-            akas[
-                (akas["_is_orig"] == 1)
-                & akas["titleId"].isin(remaining)
-                & akas["_region_lang"].notna()
-                & ~akas["region"].isin(_ENGLISH_REGIONS)
-            ]
-            .groupby("titleId")["_region_lang"]
-            .agg(lambda s: s.mode().iloc[0])
-            .to_dict()
-        )
-        lang_by_title.update(step2)
-
-    # Step 2a: English region from isOriginalTitle=1 rows.
-    # Resolves English films before they reach the score-based step 3 (which would
-    # otherwise misclassify widely-distributed English films as Japanese/Korean because
-    # their dubbed AKA entries outscore the English-region entries when English regions
-    # are excluded from step 2).
-    remaining = title_ids - lang_by_title.keys()
-    if remaining:
-        step2a = (
-            akas[
-                (akas["_is_orig"] == 1)
-                & akas["titleId"].isin(remaining)
-                & akas["_region_lang"].notna()
-                & akas["region"].isin(_ENGLISH_REGIONS)
-            ]
-            .groupby("titleId")["_region_lang"]
-            .agg(lambda s: s.mode().iloc[0])
-            .to_dict()
-        )
-        lang_by_title.update(step2a)
-
-    # Step 2b: the producing country usually lists the title under its original
-    # title, while the isOriginalTitle=1 row often carries neither region nor
-    # language (tt0118799: IT "La vita è bella", language \N). For titles that pass
-    # the step-3 gate, count the distinct regions whose aka title equals the
-    # original title (ignoring case, spacing and punctuation), skipping rows whose
-    # explicit language contradicts the region's language. A unique top language
-    # wins; a tie goes to its single non-English member if there is exactly one,
-    # and is otherwise left to the later steps.
-    remaining = title_ids - lang_by_title.keys()
-    if remaining and original_titles:
-        orig_norm: dict[str, str] = {}
-        for tid in remaining:
-            orig = original_titles.get(tid)
-            if _probably_non_english(orig, (primary_titles or {}).get(tid)):
-                normalized = _norm_title(orig)
-                if normalized:
-                    orig_norm[tid] = normalized
-        if orig_norm:
-            matches = akas[akas["titleId"].isin(orig_norm.keys()) & akas["_region_lang"].notna()]
-            matches = matches[
-                matches["_lang"].isna() | (matches["_lang"] == matches["_region_lang"])
-            ]
-            matches = matches[
-                matches["title"].map(_norm_title) == matches["titleId"].map(orig_norm)
-            ]
-            for tid, group in matches.groupby("titleId"):
-                counts = group.drop_duplicates("region")["_region_lang"].value_counts()
-                top = counts[counts == counts.iloc[0]].index.tolist()
-                if len(top) > 1:
-                    non_english = [lang for lang in top if lang != "English"]
-                    top = non_english if len(non_english) == 1 else top
-                if len(top) == 1:
-                    lang_by_title[str(tid)] = str(top[0])
-
-    # Step 2.5: script detection from originalTitle in basics (kana/hangul/Arabic/Thai/Hebrew)
-    remaining = title_ids - lang_by_title.keys()
-    if remaining and original_titles:
-        for tid in remaining:
-            orig = original_titles.get(tid)
-            if orig:
-                detected = _detect_script_language(orig)
-                if detected:
-                    lang_by_title[tid] = detected
-
-    # Step 3: score-based language selection from non-English-region akas rows.
-    # Only applied to titles with probable non-English origin, identified by:
-    #   • originalTitle != primaryTitle (different titles suggest a translation was used)
-    #   • OR originalTitle contains non-ASCII characters (diacritics / romanization)
-    # This gate prevents English films with Japanese/Korean dubbed releases from being
-    # misclassified: e.g. "Pink Floyd: Live at Pompeii" has originalTitle == primaryTitle
-    # and is all-ASCII, so it skips step 3 and falls through to step 4 (mode, English).
-    #
-    # Each (titleId, lang) pair is scored:
-    #   +2 if the akas title's script matches the explicit language (e.g. kana → Japanese),
-    #      except for a mostly-katakana title: that is a transliterated foreign title
-    #   +1 if the region's expected language matches the explicit language (region-confirmed)
-    # A tie or an all-zero score leaves the title to step 4 instead of picking the
-    # alphabetically first language.
-    remaining = title_ids - lang_by_title.keys()
-    if remaining:
-        non_english_origin: set[str] = {
-            tid
-            for tid in remaining
-            if _probably_non_english(
-                (original_titles or {}).get(tid), (primary_titles or {}).get(tid)
-            )
-        }
-
-        if non_english_origin:
-            cands = akas[
-                akas["titleId"].isin(non_english_origin)
-                & akas["_lang"].notna()
-                & ~akas["region"].isin(_ENGLISH_REGIONS)
-            ].copy()
-            if not cands.empty:
-                cands["_script"] = cands["title"].apply(
-                    lambda t: _detect_script_language(t) if isinstance(t, str) else None
-                )
-                # +1 for region-language consistency, +2 for script confirmation
-                cands["_score"] = (cands["_region_lang"] == cands["_lang"]).astype(int)
-                script_confirmed = (cands["_script"] == cands["_lang"]) & ~cands["title"].map(
-                    _mostly_katakana
-                ).astype(bool)
-                cands.loc[script_confirmed, "_score"] += 2
-
-                def _best_lang(group: "pd.DataFrame") -> str | None:
-                    totals = group.groupby("_lang")["_score"].sum()
-                    best = totals[totals == totals.max()]
-                    if len(best) != 1 or totals.max() <= 0:
-                        return None
-                    return str(best.index[0])
-
-                step3 = cands.groupby("titleId").apply(_best_lang).dropna().to_dict()
-                lang_by_title.update(step3)
-
-    # Step 4: full mode fallback — last resort, same as prior behaviour
-    remaining = title_ids - lang_by_title.keys()
-    if remaining:
-        step4 = (
-            akas[akas["titleId"].isin(remaining)]
-            .groupby("titleId")["_resolved"]
-            .agg(lambda s: s.mode().iloc[0])
-            .to_dict()
-        )
-        lang_by_title.update(step4)
-
-    all_langs_by_title: dict[str, list[str]] = (
-        akas.dropna(subset=["_resolved"])
-        .groupby("titleId")["_resolved"]
-        .agg(lambda s: sorted(s.unique().tolist()))
-        .to_dict()
-    )
+    codes.update(guess(unknown, people or {}, releases))
+    lang_by_title = {
+        tid: LANGUAGE_NAMES[code] for tid, code in codes.items() if code in LANGUAGE_NAMES
+    }
+    all_langs_by_title = {tid: sorted(languages) for tid, languages in released_in.items()}
 
     logger.info(
-        "Resolved language for %d / %d titles, country for %d titles in %.2fs",
+        "Named the language of %d / %d titles in %.2fs: %d from the table, %d guessed",
         len(lang_by_title),
         len(title_ids),
-        len(country_by_title),
         time.perf_counter() - t0,
-    )
-    null_count = len(title_ids) - len(lang_by_title)
-    logger.info(
-        "  Language null rate: %d / %d titles (%.1f%%) have no language resolved",
-        null_count,
-        len(title_ids),
-        100 * null_count / max(len(title_ids), 1),
+        len(title_ids) - len(unknown),
+        len(codes.keys() & unknown),
     )
     return lang_by_title, country_by_title, all_langs_by_title
 
@@ -1173,6 +860,14 @@ def load_candidates_from_datasets(
         principals_df = pd.DataFrame(columns=["tconst", "nconst", "ordering", "category"])
         principal_nconsts = set()
 
+    # What the people of a title worked in before is the best sign of its language, for the
+    # titles whose language is not in the table
+    known_languages = original_languages.load()
+    unknown_ids = candidate_ids - known_languages.keys()
+    languages_of_people = original_languages.of_people(
+        unknown_ids, known_languages, _everyone(raw_directors, raw_writers, principals_df)
+    )
+
     # --- Step 3: Build name lookup for only the nconsts we actually need ---
     names_path = PROJECT_ROOT / ds_cfg.name_basics
     all_needed_nconsts = crew_nconsts | principal_nconsts
@@ -1197,10 +892,10 @@ def load_candidates_from_datasets(
     # --- Step 5: Stream title.akas for language/country ---
     cand_merged = merged[merged["tconst"].isin(candidate_ids)]
     original_title_by_id = cand_merged.set_index("tconst")["originalTitle"].dropna().to_dict()
-    primary_title_by_id = cand_merged.set_index("tconst")["primaryTitle"].dropna().to_dict()
     lang_by_title, country_by_title, all_langs_by_title = _load_language_data(
-        candidate_ids, original_title_by_id, primary_title_by_id
+        candidate_ids, original_title_by_id, known_languages, languages_of_people
     )
+    del known_languages, languages_of_people
 
     # --- Step 6: Load anime whitelist ---
     anime_ids = _load_anime_ids()

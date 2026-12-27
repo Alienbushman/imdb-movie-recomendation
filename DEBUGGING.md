@@ -26,7 +26,7 @@ If the line is correct but results don't change, the problem is in the backend.
 | `max_year` | truthy |
 | `genres` | array is non-empty |
 | `exclude_genres` | array is non-empty |
-| `language` | truthy string |
+| `languages` | array is non-empty |
 | `exclude_languages` | array is non-empty |
 | `min_imdb_rating` | `> 0` (default is `0`) |
 | `max_runtime` | `< 300` (default is `300`) |

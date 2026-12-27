@@ -267,6 +267,7 @@ def titles_by_person(
             runtime_mins=row["runtime_mins"],
             genres=json.loads(row["genres"]),
             predicted_score=row["predicted_score"],
+            language=row["language"],
             languages=json.loads(row["languages"] or "[]"),
             roles=row["roles_csv"].split(",") if row.get("roles_csv") else [],
             is_rated=bool(row["is_rated"]),
@@ -1215,7 +1216,7 @@ def get_profile():
     from app.services.ingest import load_watchlist
     from app.services.pipeline import _state
     from app.services.profile import build_taste_profile
-    from app.services.scored_store import load_crew, load_rated_titles
+    from app.services.scored_store import load_crew, load_rated_languages, load_rated_titles
 
     titles = _state.get("titles") or load_rated_titles()
     if not titles:
@@ -1237,4 +1238,5 @@ def get_profile():
         rated_writers=crew.get("writer"),
         rated_composers=crew.get("composer"),
         rated_cinematographers=crew.get("cinematographer"),
+        rated_languages=load_rated_languages(),
     )

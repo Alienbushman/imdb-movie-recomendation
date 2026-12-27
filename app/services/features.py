@@ -349,8 +349,9 @@ def rated_title_is_anime(imdb_id: str, genres: list[str]) -> bool:
     """Whether a rated title is anime, by the same list the catalogue uses.
 
     Calling every rated animation "anime" taught the model that Pixar films are anime
-    and then asked it about a catalogue where they are not. The ratings export has no
-    language, so the catalogue's fallback for unlisted Japanese animation cannot apply.
+    and then asked it about a catalogue where they are not. The catalogue also counts
+    unlisted animation in Japanese. Rated titles come here without a language, so the few
+    of them that are not on the list are no anime to the models.
     """
     from app.services.candidates import anime_ids
 

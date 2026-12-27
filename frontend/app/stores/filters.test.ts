@@ -1,10 +1,69 @@
 import { createPinia, setActivePinia } from 'pinia'
 import { beforeEach, describe, expect, it } from 'vitest'
-import { useFiltersStore } from './filters'
+import { ALL_LANGUAGES, useFiltersStore } from './filters'
 
 describe('useFiltersStore', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
+  })
+
+  describe('offeredLanguages', () => {
+    it('is the list, without doubles', () => {
+      const store = useFiltersStore()
+      store.addSelectedLanguage('Hindi')
+      expect(store.offeredLanguages).toEqual(ALL_LANGUAGES)
+      expect(new Set(ALL_LANGUAGES).size).toBe(ALL_LANGUAGES.length)
+    })
+
+    it('has a chip for a rare language picked from a card, until it is switched off', () => {
+      const store = useFiltersStore()
+      store.addSelectedLanguage('Zulu')
+      store.addExcludedLanguage('Welsh')
+      expect(store.offeredLanguages.slice(-2)).toEqual(['Zulu', 'Welsh'])
+      store.removeSelectedLanguage('Zulu')
+      store.removeExcludedLanguage('Welsh')
+      expect(store.offeredLanguages).toEqual(ALL_LANGUAGES)
+    })
+  })
+
+  describe('allows', () => {
+    const film = { genres: ['Drama', 'Crime'], language: 'Hindi' as string | null }
+
+    it('lets every title pass without filters', () => {
+      expect(useFiltersStore().allows({ genres: [], language: null })).toBe(true)
+    })
+
+    it('needs one of the selected genres and languages', () => {
+      const store = useFiltersStore()
+      store.selectedGenres = ['Crime', 'Horror']
+      store.selectedLanguages = ['Hindi', 'Tamil']
+      expect(store.allows(film)).toBe(true)
+      expect(store.allows({ ...film, genres: ['Drama'] })).toBe(false)
+      expect(store.allows({ ...film, language: 'English' })).toBe(false)
+      expect(store.allows({ ...film, language: null })).toBe(false)
+    })
+
+    it('drops excluded genres and languages, and keeps a title of unknown language', () => {
+      const store = useFiltersStore()
+      store.excludedLanguages = ['Hindi']
+      expect(store.allows(film)).toBe(false)
+      expect(store.allows({ ...film, language: null })).toBe(true)
+      store.excludedGenres = ['Crime']
+      expect(store.allows({ ...film, language: null })).toBe(false)
+    })
+  })
+
+  describe('a click on a card replaces the opposite choice', () => {
+    it('a language is no longer excluded, a genre no longer selected', () => {
+      const store = useFiltersStore()
+      store.excludedLanguages = ['Hindi', 'Tamil']
+      store.selectedGenres = ['Crime', 'Drama']
+      store.addSelectedLanguage('Hindi')
+      store.addExcludedGenre('Crime')
+      expect(store.buildFilters()).toMatchObject({
+        languages: ['Hindi'], exclude_languages: ['Tamil'], genres: ['Drama'], exclude_genres: ['Crime'],
+      })
+    })
   })
 
   describe('buildFilters', () => {

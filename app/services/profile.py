@@ -94,10 +94,10 @@ def _decade_stats(titles: list[RatedTitle]) -> list[TasteDecadeStat]:
     )
 
 
-def _language_stats(titles: list[RatedTitle], top_n: int = 10) -> list[TasteLanguageStat]:
-    counts = Counter(t.language for t in titles if t.language)
+def _language_stats(languages: list[str], top_n: int = 10) -> list[TasteLanguageStat]:
     return [
-        TasteLanguageStat(language=lang, count=count) for lang, count in counts.most_common(top_n)
+        TasteLanguageStat(language=lang, count=count)
+        for lang, count in Counter(languages).most_common(top_n)
     ]
 
 
@@ -148,8 +148,13 @@ def build_taste_profile(
     rated_writers: dict[str, list[str]] | None = None,
     rated_composers: dict[str, list[str]] | None = None,
     rated_cinematographers: dict[str, list[str]] | None = None,
+    rated_languages: list[str] | None = None,
 ) -> TasteProfileResponse:
-    """Assemble the visualisation payload from rated titles + crew lookups."""
+    """Assemble the visualisation payload from rated titles + crew lookups.
+
+    ``rated_languages`` has one entry per title whose language is known: the ratings themselves
+    come without.
+    """
     if not titles:
         return TasteProfileResponse(health=_health())
 
@@ -198,7 +203,9 @@ def build_taste_profile(
         top_composers=_person_stats(composer_pairs),
         top_cinematographers=_person_stats(cine_pairs),
         decade_distribution=_decade_stats(titles),
-        language_distribution=_language_stats(titles),
+        language_distribution=_language_stats(
+            rated_languages or [t.language for t in titles if t.language]
+        ),
         runtime_histogram=_runtime_histogram(titles),
         health=_health(),
     )

@@ -70,8 +70,8 @@ function handleExcludeGenre(genre: string) {
   similar.applyFilters()
 }
 
-function handleExcludeLanguage(language: string) {
-  filters.addExcludedLanguage(language)
+function handleIncludeLanguage(language: string) {
+  filters.addSelectedLanguage(language)
   similar.applyFilters()
 }
 
@@ -204,7 +204,7 @@ onMounted(() => {
           :item="toSimilarCardItem(item)"
           @dismissed="handleDismissed"
           @exclude-genre="handleExcludeGenre"
-          @exclude-language="handleExcludeLanguage"
+          @include-language="handleIncludeLanguage"
         />
       </div>
 
