@@ -27,6 +27,7 @@ Record non-obvious implementation choices here as subtasks are completed. Future
 **Context:** IMDB returned 503 after ~45 pages of rapid sequential requests during testing. The scraper is used interactively (user clicks a button), so it can't run infinitely slowly.
 **Decision:** Add a 1.5s delay between page navigations. On 503/timeout on a subsequent page, stop and return whatever rows have been collected so far rather than failing the whole request. Log the partial count. Retry each page up to 2 times before giving up.
 **Reason:** 1.5s × ~9 pages for 2150 ratings ≈ 14s of pure delay — acceptable. Returning partial data is better than a total failure if IMDB rate-limits mid-scrape. The user can re-run to get a fresh full scrape.
+**Replaced on 2026-12-27:** A page that stays away after two more tries now ends the fetch with an error, and the ratings kept so far stay. The list that is fetched replaces them, so a part of it cost ratings without anybody noticing.
 
 ### [Subtask 7 — CSV Upload Fallback] Upload saves to disk, no pipeline trigger
 **Context:** Options were: (a) save file then auto-trigger pipeline, (b) save file and let user click Generate, (c) accept file in-memory and pass directly to pipeline.

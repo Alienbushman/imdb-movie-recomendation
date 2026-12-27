@@ -112,7 +112,7 @@ Interactive docs (Swagger UI) are at `/docs`. ReDoc is at `/redoc`. Routes marke
 |--------|----------|-----|-------------|
 | GET | `/health` | Setup | Health check |
 | POST | `/api/v1/download-datasets` | Setup | *operator* — Download IMDB dataset files (~1 GB, run once) |
-| GET | `/api/v1/status` | Setup | Pipeline state: titles loaded, model trained, last run, `open_to_everyone`, `operator_enabled` |
+| GET | `/api/v1/status` | Setup | Pipeline state: titles loaded, model trained, last run, a run that did not finish, `open_to_everyone`, `operator_enabled` |
 | GET | `/api/v1/operator/check` | Setup | *operator* — 204 if the token is valid, 401 if not, 403 if disabled |
 | POST | `/api/v1/recommendations` | Recommendations | *operator* — Run full pipeline, return all categories |
 | POST | `/api/v1/recommendations?retrain=true` | Recommendations | *operator* — Force-retrain the taste model (cooldown: 429 + `Retry-After`) |
@@ -194,6 +194,7 @@ app/                            # Python backend (FastAPI)
   models/schemas.py             # Typed request/response models
   services/
     pipeline.py                 # Orchestrator (4-step pipeline)
+    run_record.py               # Note on disk how the last run went
     ingest.py                   # Parse IMDB CSV export
     features.py                 # Feature engineering (genres, derived)
     candidates.py               # Load + cache candidates from IMDB bulk datasets

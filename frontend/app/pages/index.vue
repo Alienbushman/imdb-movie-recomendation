@@ -1,10 +1,12 @@
 <script setup lang="ts">
 import type { PipelineStatus } from '../types'
-import { useRecommendationsStore } from '../stores/recommendations'
+import { describeUnfinishedRun, useRecommendationsStore } from '../stores/recommendations'
 import { useFiltersStore } from '../stores/filters'
+import { useOwnRunStore } from '../stores/ownRun'
 
 const recommendations = useRecommendationsStore()
 const filters = useFiltersStore()
+const ownRun = useOwnRunStore()
 const api = useApi()
 const operator = useOperator()
 
@@ -43,13 +45,34 @@ function removeExcludedLanguageAndApply(language: string) {
   recommendations.applyFilters()
 }
 
+// Shown after an upload, which does not change the model by itself, until a run is started.
+const uploadNotice = ref<string | null>(null)
+watch(() => recommendations.generateProgress, (progress) => {
+  if (progress) uploadNotice.value = null
+})
+
+// Make a file the source of the next runs. With an IMDb address they would fetch the ratings from
+// there instead and replace the file.
+async function saveRatings(file: File): Promise<number> {
+  const saved = await api.uploadWatchlist(file)
+  recommendations.savedImdbUrl = ''
+  return saved.rated_titles
+}
+
 async function handleCsvUpload(file: File) {
+  recommendations.clearError()
   try {
-    await api.uploadWatchlist(file)
+    const address = recommendations.savedImdbUrl
+    const count = await saveRatings(file)
     await recommendations.generate()
+    if (!recommendations.error && recommendations.lastOperation === 'filter') {
+      uploadNotice.value = `${count} ratings saved. The titles have left the lists, `
+        + 'but the model has not learned from them yet: press Retrain Model for that.'
+        + (address ? ' The IMDb address was removed, or the run would fetch the ratings from there and replace this file.' : '')
+    }
   } catch (e: unknown) {
     const err = e as { data?: { detail?: string }; message?: string }
-    recommendations.error = err.data?.detail || err.message || 'Failed to upload watchlist'
+    recommendations.reportFailure(err.data?.detail || err.message || 'Failed to upload watchlist')
   }
 }
 
@@ -64,28 +87,54 @@ function scrollToTop() {
   contentEl.value?.scrollTo({ top: 0, behavior: 'smooth' })
 }
 
+// For whoever may start runs: the last one brought nothing new, even if that was before this visit.
+const unfinishedRunText = computed(() => {
+  const run = recommendations.unfinishedRun
+  const busy = recommendations.loading || !!recommendations.error
+  return run && operator.isOperator.value && !busy ? describeUnfinishedRun(run) : null
+})
+
 // The setup wizard only matters to the operator: visitors cannot start a run, so for
 // them an empty deployment reads "Recommendations are being prepared" instead.
 const needsSetup = ref(false)
 const showSetupWizard = computed(() => needsSetup.value && operator.isOperator.value)
+watch(() => recommendations.data, (lists) => {
+  if (lists) needsSetup.value = false // the first run is done, whoever started it
+})
 const setupStatus = ref<PipelineStatus | null>(null)
 let statusPollInterval: ReturnType<typeof setInterval> | null = null
 let statusRetryTimer: ReturnType<typeof setTimeout> | null = null
 let unmounted = false
+let settled = false // the first reads are over: each clears the error when it starts
 
 function applyStatus(status: PipelineStatus) {
   setupStatus.value = status
-  if (status.pipeline_running) {
+  recommendations.noteStatus(status)
+  const endedUnseen = !!ownRun.startedAt && ownRun.startedAt === status.pipeline_started_at
+  if (status.pipeline_running || endedUnseen) {
     // A pipeline run is already in progress (different tab, prior session, or
-    // a page refresh mid-run). Attach to it so the page shows progress and gets
-    // the results when it finishes — don't start a new run.
+    // a page refresh mid-run), or the one this page started has ended since. Attach to
+    // it so the page shows progress and what became of it — don't start a new run.
     needsSetup.value = !status.watchlist_ready || !status.scored_db_ready
-    recommendations.attachToRunningPipeline()
-    return
+    recommendations.attachToRunningPipeline(status.pipeline_started_at)
+  } else {
+    // Fresh install: the operator gets the wizard (polling starts when it shows).
+    needsSetup.value = !status.watchlist_ready
   }
-  // Fresh install: the operator gets the wizard (polling starts when it shows).
-  needsSetup.value = !status.watchlist_ready
+  settled = true
+  tellUntold()
 }
+
+// Why a press on a button brought nothing may arrive while another page is open or the tab is in the
+// background, and a phone may drop the tab then. It counts as told once this page has shown it.
+function tellUntold() {
+  if (!settled || !ownRun.untold || document.visibilityState !== 'visible') return
+  // Why the lists cannot be shown right now stays in front of it.
+  const other = recommendations.error === ownRun.untold ? null : recommendations.error
+  recommendations.error = other ? `${other.replace(/[.\s]+$/, '')}. ${ownRun.untold}` : ownRun.untold
+  ownRun.untold = null
+}
+watch(() => ownRun.untold, tellUntold)
 
 // Status and results load in parallel: the results read (the slow one) must not wait
 // for /status. Neither ever starts a run.
@@ -117,7 +166,7 @@ function scheduleStatusRetry() {
       if (unmounted) return
       // The first results read probably failed with the backend down: read again.
       if (!recommendations.data && !recommendations.loading) await recommendations.loadOrGenerate()
-      applyStatus(status)
+      if (!unmounted) applyStatus(status)
     } catch {
       scheduleStatusRetry()
     }
@@ -145,11 +194,11 @@ watch(showSetupWizard, (show) => {
 async function handleSetupStart(imdbUrl: string | undefined, file: File | undefined) {
   if (file) {
     try {
-      await api.uploadWatchlist(file)
+      await saveRatings(file)
       await recommendations.generate()
     } catch (e: unknown) {
       const err = e as { data?: { detail?: string }; message?: string }
-      recommendations.error = err.data?.detail || err.message || 'Failed to upload watchlist'
+      recommendations.reportFailure(err.data?.detail || err.message || 'Failed to upload watchlist')
     }
   } else {
     await recommendations.generate(false, imdbUrl)
@@ -161,11 +210,14 @@ async function handleSetupStart(imdbUrl: string | undefined, file: File | undefi
 
 onMounted(() => {
   initializeApp()
+  document.addEventListener('visibilitychange', tellUntold)
   contentEl.value?.addEventListener('scroll', onScroll)
 })
 
 onUnmounted(() => {
   unmounted = true
+  recommendations.clearError() // it was seen
+  document.removeEventListener('visibilitychange', tellUntold)
   if (statusRetryTimer) {
     clearTimeout(statusRetryTimer)
     statusRetryTimer = null
@@ -185,7 +237,7 @@ onUnmounted(() => {
       :status="setupStatus"
       :generate-running="recommendations.loading"
       :generate-progress="recommendations.generateProgress"
-      :generate-error="recommendations.error"
+      :generate-error="recommendations.error ?? unfinishedRunText"
       @started="handleSetupStart"
     />
     <div class="d-flex page-root">
@@ -221,6 +273,32 @@ onUnmounted(() => {
             {{ recommendations.generateProgress.label || 'Starting…' }}
           </span>
         </div>
+      </v-alert>
+
+      <v-alert
+        v-if="unfinishedRunText"
+        data-e2e="unfinished-run-banner"
+        type="warning"
+        variant="tonal"
+        density="compact"
+        closable
+        class="mb-4"
+        @click:close="recommendations.unfinishedRun = null"
+      >
+        {{ unfinishedRunText }}
+      </v-alert>
+
+      <v-alert
+        v-if="uploadNotice && !recommendations.loading"
+        data-e2e="upload-notice"
+        type="info"
+        variant="tonal"
+        density="compact"
+        closable
+        class="mb-4"
+        @click:close="uploadNotice = null"
+      >
+        {{ uploadNotice }}
       </v-alert>
 
       <ActiveFilterSummary

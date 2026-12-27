@@ -1,4 +1,4 @@
-import type { ApiError, RecommendationFilters, RecommendationResponse, DismissResponse, DismissedListResponse, PipelineStatus, TitleSearchResult, SimilarResponse, PersonSearchResult, PersonTitlesResponse, WatchlistResponse, WatchlistListResponse, TitleMedia, FeedbackEntry, FeedbackKind, FeedbackListResponse, TasteProfileResponse } from '../types'
+import type { ApiError, RecommendationFilters, RecommendationResponse, DismissResponse, DismissedListResponse, PipelineStatus, TitleSearchResult, SimilarResponse, PersonSearchResult, PersonTitlesResponse, WatchlistResponse, WatchlistListResponse, TitleMedia, FeedbackEntry, FeedbackKind, FeedbackListResponse, TasteProfileResponse, WatchlistUploadResult } from '../types'
 
 // The one non-GET route the API leaves public: it is how visitors read results
 // (it queries the last run's scores and never starts work). See docs/operator.md.
@@ -120,13 +120,13 @@ export function useApi() {
     if (force) {
       query.force = true
     }
-    return fetchApi<{ status: string }>('/recommendations/start', { method: 'POST', query })
+    return fetchApi<{ status: string, started_at: string }>('/recommendations/start', { method: 'POST', query })
   }
 
-  async function uploadWatchlist(file: File): Promise<{ message: string }> {
+  async function uploadWatchlist(file: File): Promise<WatchlistUploadResult> {
     const formData = new FormData()
     formData.append('file', file)
-    return fetchApi<{ message: string }>('/upload-watchlist', {
+    return fetchApi<WatchlistUploadResult>('/upload-watchlist', {
       method: 'POST',
       body: formData,
     })

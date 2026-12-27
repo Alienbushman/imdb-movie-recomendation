@@ -404,4 +404,4 @@ def test_a_run_that_fails_while_saving_keeps_the_old_results(db, run, monkeypatc
         run()
     assert _listed() == ["tt_old"]
     assert leaf_similarity._cache is not None
-    assert _leftovers(db) == ["leaf_indices.npz", "seen_ids.json"]
+    assert _leftovers(db) == ["last_run.json", "leaf_indices.npz", "seen_ids.json"]

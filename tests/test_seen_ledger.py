@@ -250,6 +250,17 @@ def test_an_upload_adds_its_titles_to_the_ledger_without_a_run(isolated, monkeyp
     assert res.json()["rated_titles"] == 2
     assert res.json()["newly_excluded"] == 2
     assert ingest.load_seen_ledger() == {"tt0000009", "tt0000011", "tt0000012"}
+    ratings = isolated / "watchlist.csv"
+    saved = ratings.read_bytes()
+
+    unrated = "".join(line for line in body.splitlines(True) if not line.startswith("tt000001"))
+    unrated += "tt0000013,,,Third Film,x,u,movie,7.3,120,2003,Drama,1,2003,D\n"
+    res = TestClient(app, headers={"X-Operator-Token": token}).post(
+        "/api/v1/upload-watchlist", files={"file": ("list.csv", unrated.encode(), "text/csv")}
+    )
+    assert res.status_code == 422, res.text
+    assert "no ratings" in res.json()["detail"]
+    assert ratings.read_bytes() == saved, "a file without ratings replaced the ratings"
 
 
 def _scored(n: int, genres=("Drama",)):

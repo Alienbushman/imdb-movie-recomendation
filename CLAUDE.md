@@ -17,6 +17,7 @@ A personalized movie/series recommendation system that learns your taste from yo
 │   ├── second_opinion.py   # Command: write the question for a language model, read its answer
 │   ├── services/           # Business logic
 │       ├── pipeline.py     # Orchestrates the 4-step pipeline
+│       ├── run_record.py   # Notes on disk how the last run went, for GET /status after a restart
 │       ├── ingest.py       # Parses IMDB watchlist CSV
 │       ├── model.py        # Training, held-out check, prediction, explanations
 │       ├── rating_model.py # The default model: adjusted IMDb rating + LightGBM trees

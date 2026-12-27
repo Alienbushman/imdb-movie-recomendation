@@ -40,6 +40,7 @@ from app.services.pipeline import (
     PipelineCooldownError,
     ensure_datasets,
     get_pipeline_status,
+    get_progress,
     get_recommendations_from_db,
     run_pipeline,
     start_pipeline_async,
@@ -51,6 +52,7 @@ from app.services.scored_store import (
     search_people,
     search_titles,
 )
+from app.services.scrape import WrongAddressError
 from app.services.watchlist import (
     add_to_watchlist,
     get_watchlist_ids,
@@ -157,7 +159,9 @@ def get_status():
 
     Useful for checking whether the model has been trained and how many
     candidates are loaded, without triggering a full pipeline run.
-    `last_run` is `null` if the pipeline has not been run since the server started.
+    `last_run` is when the most recent complete run ended, and `unfinished_run` tells of a
+    later one that failed or was cut off by a restart. Both outlive a restart of the server;
+    the `pipeline_*` fields start anew.
     `operator_enabled` says whether operator actions are enabled on this deployment,
     `open_to_everyone` whether they need no operator at all.
     """
@@ -587,7 +591,10 @@ def generate_recommendations(
     tags=["Recommendations"],
     dependencies=_OPERATOR_ONLY,
     responses={
-        202: {"description": "Pipeline was started; poll GET /status for progress."},
+        202: {
+            "description": "Pipeline was started, at `started_at`; poll GET /status for progress."
+        },
+        400: {"description": "`imdb_url` names no user of IMDb. Nothing was started."},
         **_OPERATOR_RESPONSES,
         **_RUN_REFUSED_RESPONSES,
     },
@@ -616,8 +623,12 @@ def start_recommendations(
     Returns immediately with ``202 Accepted`` so clients behind reverse proxies
     with short timeouts (e.g. 60s) don't see a 504. Poll ``GET /status`` to
     observe progress via the ``pipeline_running``, ``pipeline_step``, and
-    ``pipeline_step_label`` fields. Once ``pipeline_running`` flips back to
-    false, call ``POST /recommendations/filter`` to fetch the scored results.
+    ``pipeline_step_label`` fields. They are about this run as long as
+    ``pipeline_started_at`` is its ``started_at``. Once ``pipeline_running`` is false again,
+    ``pipeline_result`` says what the run did, or that it was refused because
+    ``imdb_url`` leads to no ratings or to another person's. If it is null, the run failed
+    or a restart of the server cut it off, unless ``last_run`` is later than its start.
+    ``POST /recommendations/filter`` returns the results.
 
     Operator only, unless the deployment is open to everyone. 409 while another run
     (sync or async) is in progress; 429 with ``Retry-After`` for a ``retrain``,
@@ -629,11 +640,16 @@ def start_recommendations(
         imdb_url,
     )
     try:
-        start_pipeline_async(retrain=retrain, filters=filters, imdb_url=imdb_url, force=force)
+        started_at = start_pipeline_async(
+            retrain=retrain, filters=filters, imdb_url=imdb_url, force=force
+        )
+    except WrongAddressError as e:
+        logger.info("POST /recommendations/start — bad input: %s", e)
+        raise HTTPException(status_code=400, detail=str(e)) from e
     except (PipelineBusyError, PipelineCooldownError) as e:
         logger.info("POST /recommendations/start — refused: %s", e)
         raise _run_refused(e) from e
-    return {"status": "started"}
+    return {"status": "started", "started_at": started_at}
 
 
 @router.post(
@@ -762,6 +778,7 @@ def get_anime_recommendations(filters: FilterDeps):
     responses={
         200: {"description": "Watchlist uploaded and saved successfully."},
         400: {"description": "File is not a .csv file."},
+        409: {"description": "A pipeline run is in progress. Nothing was saved."},
         422: {
             "description": (
                 "File does not look like an IMDB ratings export, or, where everyone may "
@@ -784,6 +801,9 @@ async def upload_watchlist(file: UploadFile = File(...)) -> dict:
 
     Where everyone may upload, a file is taken only if at least half of the ratings kept
     here are in it: the app keeps one person's, and another person's would replace them.
+
+    While a run is in progress the answer is 409: it has read the ratings already, or will
+    put the ones it is fetching in place of the file.
     """
     if not file.filename or not file.filename.endswith(".csv"):
         raise HTTPException(status_code=400, detail="File must be a .csv file.")
@@ -822,11 +842,28 @@ async def upload_watchlist(file: UploadFile = File(...)) -> dict:
         rating = (row.get("Your Rating") or "").strip()
         if re.fullmatch(r"tt\d+", const) and rating.isdigit() and 1 <= int(rating) <= 10:
             ratings[const] = int(rating)
+    if not ratings:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "This file has no ratings. Please upload the export of your ratings, "
+                "not that of your watchlist or of a list."
+            ),
+        )
 
     try:
         check_whose_ratings(ratings)
     except ForeignRatingsError as e:
         raise HTTPException(status_code=422, detail=str(e)) from e
+
+    if get_progress()["running"]:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "A run is going on, and it would not use this file. "
+                "Please upload it again when the run has ended."
+            ),
+        )
 
     settings = get_settings()
     watchlist_path = PROJECT_ROOT / settings.data.watchlist_path

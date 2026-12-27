@@ -311,9 +311,10 @@ def test_valid_bearer_token_reaches_the_setup_routes(tmp_path, monkeypatch):
 def test_valid_token_starts_a_run(operator):
     res = operator.post(ASYNC_RUN)
     assert res.status_code == 202
-    assert res.json() == {"status": "started"}
     _wait_idle()
-    assert "no datasets" in pl.get_progress()["error"]
+    progress = pl.get_progress()
+    assert res.json() == {"status": "started", "started_at": progress["started_at"]}
+    assert "no datasets" in progress["error"]
 
 
 # ---------------------------------------------------------------------------
@@ -518,8 +519,8 @@ def test_another_persons_ratings_change_nothing(everyone, tmp_path, others):
     assert _upload(everyone, KEPT).status_code == 200
     res = _upload(everyone, others)
     assert res.status_code == 422
+    assert ("another person" if others else "no ratings") in res.json()["detail"]
     # Without numbers: they would give away single ratings to whoever tries one at a time.
-    assert "another person" in res.json()["detail"]
     assert not any(c.isdigit() for c in res.json()["detail"])
     assert (tmp_path / "watchlist.csv").read_text(encoding="utf-8") == _csv(KEPT)
     assert ingest.load_seen_ledger() == set(KEPT)
@@ -555,6 +556,26 @@ def test_ratings_fetched_from_imdb_are_checked_too(everyone, tmp_path, monkeypat
     now = (tmp_path / "watchlist.csv").read_text(encoding="utf-8")
     assert now == _csv(fetched if taken else KEPT)
     assert ingest.load_seen_ledger() == set(fetched) | set(KEPT) if taken else set(KEPT)
+
+
+def test_ratings_are_not_taken_while_a_run_is_going_on(everyone, tmp_path, blocked_pipeline):
+    """The run has read the old ones, or puts those it is fetching in place of the file."""
+    assert _upload(everyone, KEPT).status_code == 200
+    entered, release = blocked_pipeline
+    newer = {**KEPT, "tt0000999": 9}
+    try:
+        assert everyone.post(f"{ASYNC_RUN}?retrain=true").status_code == 202
+        assert entered.wait(15), "the run never reached the pipeline"
+        assert _upload(everyone, OTHER_TITLES).status_code == 422  # no use in coming back
+        res = _upload(everyone, newer)
+        assert res.status_code == 409
+        assert "when the run has ended" in res.json()["detail"]
+        assert (tmp_path / "watchlist.csv").read_text(encoding="utf-8") == _csv(KEPT)
+        assert ingest.load_seen_ledger() == set(KEPT)
+    finally:
+        release.set()
+    _wait_idle()
+    assert _upload(everyone, newer).status_code == 200
 
 
 def test_the_operator_may_switch_to_another_persons_ratings(operator, tmp_path):

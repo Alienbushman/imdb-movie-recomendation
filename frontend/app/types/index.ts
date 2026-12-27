@@ -7,7 +7,8 @@ export const CONTENT_TABS: ContentTab[] = ['movies', 'series', 'anime']
 export interface ApiError {
   status?: number
   statusCode?: number
-  data?: { detail?: string }
+  /** For a value the server does not take (422) a list of what is wrong, otherwise a text */
+  data?: { detail?: string | { loc?: (string | number)[], msg: string }[] }
   message?: string
   response?: { status?: number, headers?: { get?: (name: string) => string | null } }
   /** Set by useApi on a failed operator-gated call (401/403/409/429) or a locked-mode refusal */
@@ -261,6 +262,22 @@ export interface TasteProfileResponse {
   health: TasteHealth
 }
 
+/** What POST /upload-watchlist saved: ratings in the file, and titles that were not known as seen */
+export interface WatchlistUploadResult {
+  message: string
+  rated_titles: number
+  newly_excluded: number
+}
+
+/** The most recent run when it did not get as far as new results (error null: the server restarted) */
+export interface UnfinishedRun {
+  started_at: string
+  retrain: boolean
+  step: number | null
+  step_label: string | null
+  error: string | null
+}
+
 export interface PipelineStatus {
   rated_titles_count: number
   candidates_count: number
@@ -274,7 +291,11 @@ export interface PipelineStatus {
   pipeline_step: number | null
   pipeline_step_label: string | null
   pipeline_error: string | null
+  /** Null after a server restart, also when a run was going on */
   pipeline_started_at: string | null
+  /** What the finished run did; 'unchanged' means the results that were there, 'refused' that the address was no good */
+  pipeline_result?: 'trained' | 'scored' | 'unchanged' | 'refused' | null
+  unfinished_run?: UnfinishedRun | null
   /** Whether operator actions are enabled on this deployment; absent on backends that predate the gate */
   operator_enabled?: boolean
   /** Whether everyone may start runs and change things here, without an operator token */

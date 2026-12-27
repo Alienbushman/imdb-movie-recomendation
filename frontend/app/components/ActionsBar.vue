@@ -1,10 +1,10 @@
 <script setup lang="ts">
 import { storeToRefs } from 'pinia'
-import { useRecommendationsStore } from '../stores/recommendations'
+import { useRecommendationsStore, type LastOperation } from '../stores/recommendations'
 
 defineProps<{
   loading: boolean
-  lastOperation: 'filter' | 'generate' | null
+  lastOperation: LastOperation | null
   modelAccuracy: number | null
 }>()
 
@@ -27,6 +27,19 @@ const imdbUrl = computed({
   set: (v: string | null) => { savedImdbUrl.value = v ?? '' },
 })
 const showDataSource = ref(false)
+
+const operationLabels: Record<LastOperation, string> = {
+  filter: '⚡ from cache',
+  generate: '🔄 lists recalculated',
+  train: '🔄 model retrained',
+}
+
+// Empty the field if the file was not taken: when the same one is chosen again, a browser that
+// still holds it does not react.
+const csvFile = ref<File | null>(null)
+watch(() => recommendations.error, (error) => {
+  if (error) csvFile.value = null
+})
 
 function handleCsvUpload(files: File | File[] | null) {
   const file = Array.isArray(files) ? files[0] : files
@@ -79,7 +92,7 @@ function handleCsvUpload(files: File | File[] | null) {
     </template>
     <v-spacer />
     <v-chip v-if="lastOperation" data-e2e="chip-last-operation" :color="lastOperation === 'filter' ? 'success' : 'info'" variant="tonal" size="small">
-      {{ lastOperation === 'filter' ? '⚡ from cache' : '🔄 full run' }}
+      {{ operationLabels[lastOperation] }}
     </v-chip>
     <v-chip v-if="modelAccuracy" data-e2e="chip-model-accuracy" variant="outlined" size="small">
       MAE: {{ modelAccuracy }}
@@ -104,6 +117,7 @@ function handleCsvUpload(files: File | File[] | null) {
           class="mb-2"
         />
         <v-file-input
+          v-model="csvFile"
           label="Or upload CSV manually"
           accept=".csv"
           hint="Export from IMDB → Your ratings → Export"
@@ -111,6 +125,7 @@ function handleCsvUpload(files: File | File[] | null) {
           variant="outlined"
           prepend-icon="mdi-upload"
           density="compact"
+          :disabled="loading"
           @update:model-value="handleCsvUpload"
         />
         <div v-if="openToEveryone" data-e2e="one-person-note" class="text-caption text-medium-emphasis mt-3">

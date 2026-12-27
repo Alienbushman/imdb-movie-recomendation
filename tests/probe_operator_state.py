@@ -20,10 +20,10 @@ every file in the copy, outside ``app/``, before and after each phase:
 2. Refused calls. With the token unset or shorter than 24 characters (403), set
    but not sent (401), and set but wrong (401), each of the ten gated writers
    leaves the files byte-identical and never reaches the pipeline or a download.
-3. The right token. The same ten calls change exactly the seven user stores:
-   the six the writers own, plus the seen-ID ledger, which an upload feeds
-   with the rated titles in its file. The scored results visitors read and the
-   candidate cache stay as they were.
+3. The right token. The same ten calls change exactly the seven user stores
+   (the six the writers own, plus the seen-ID ledger, which an upload feeds
+   with the rated titles in its file) and the record of the last run. The scored
+   results visitors read and the candidate cache stay as they were.
 
 The pipeline stops at its first step (``load_watchlist`` is stubbed) and the
 dataset downloads are stubbed; both are counted. No network, datasets or model
@@ -53,6 +53,7 @@ UPLOADED_RATINGS = b"Const,Your Rating\ntt0000006,6\n"
 CANDIDATE_CACHE = "data/cache/imdb_candidates.json"
 CANDIDATE_META = "data/cache/imdb_candidates.meta.json"
 SCORED_DB = "data/cache/scored_candidates.db"
+RUN_RECORD = "data/cache/last_run.json"
 USER_STORES = sorted(
     "data/" + name
     for name in (
@@ -317,15 +318,14 @@ def _probe(tmp: Path) -> int:
 
     # 3. The right token, sent in each header style in turn.
     os.environ["IMDB_OPERATOR_TOKEN"] = TOKEN
-    codes = [
-        client.request(
-            method, path, headers=(_x_token if i % 2 else _bearer)(TOKEN), **kwargs
-        ).status_code
-        for i, (method, _, path, kwargs) in enumerate(WRITERS)
-    ]
-    deadline = time.monotonic() + 15
-    while pipeline.get_progress()["running"] and time.monotonic() < deadline:
-        time.sleep(0.05)
+    codes = []
+    for i, (method, _, path, kwargs) in enumerate(WRITERS):
+        headers = (_x_token if i % 2 else _bearer)(TOKEN)
+        codes.append(client.request(method, path, headers=headers, **kwargs).status_code)
+        # The run started in the background has to end first: no upload is taken during a run.
+        deadline = time.monotonic() + 15
+        while pipeline.get_progress()["running"] and time.monotonic() < deadline:
+            time.sleep(0.05)
     changed = _changed(baseline, _snapshot(tmp))
     print("right token:", codes, "| calls", dict(calls), "| changed", changed)
     check(codes == ALLOWED_CODES, "right token: status codes")
@@ -333,7 +333,10 @@ def _probe(tmp: Path) -> int:
         dict(calls) == {"pipeline": 2, "pipeline work": 2, "download": 1},
         "right token: each run reaches the pipeline once and the download route downloads once",
     )
-    check(changed == USER_STORES, "right token: exactly the seven user stores change")
+    check(
+        changed == sorted([*USER_STORES, RUN_RECORD]),
+        "right token: exactly the seven user stores and the record of the last run change",
+    )
     check(SCORED_DB in baseline and CANDIDATE_CACHE in baseline, "baseline holds the read path")
 
     if failures:

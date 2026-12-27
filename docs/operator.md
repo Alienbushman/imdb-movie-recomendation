@@ -33,7 +33,8 @@ and give thumbs, and everybody sees the result. What that means:
   in the next training (`dismissal_weight` and `feedback_weight` in
   `config.yaml`).
 
-Everything from here to *Pipeline runs* is about a deployment with an operator.
+The token, the list of gated routes and the answers 401 and 403 below matter only on a deployment
+with an operator. The rest applies to both.
 
 ## Settings
 
@@ -96,8 +97,9 @@ Plus `GET /api/v1/operator/check`, which only validates the token.
 | 204 | `GET /api/v1/operator/check` with a valid token | Store the token; show operator controls. |
 | 401 | Gate enabled, token missing or wrong (`WWW-Authenticate: Bearer`) | Ask for the token again. |
 | 403 | Operator actions are disabled on this deployment | Hide operator controls; no token will help. |
+| 400 | An `imdb_url` that names no user of IMDb, or an upload that is no `.csv` file. No run was started. `POST /recommendations` also answers 400 after a run that was refused because the address leads to no ratings or to another person's; that run counts for the cooldown | Show the `detail`. |
 | 422 | An upload that is no IMDb ratings export or, where everyone may upload, holds another person's ratings | Show the `detail`. |
-| 409 | A pipeline run (sync or async) is already in progress; or, on a read route, nothing has been generated yet | Poll `GET /api/v1/status` until `pipeline_running` is false; for reads, show "not generated yet". |
+| 409 | A pipeline run (sync or async) is already in progress: no second one is started, and an upload is not taken; or, on a read route, nothing has been generated yet | Poll `GET /api/v1/status` until `pipeline_running` is false; for reads, show "not generated yet". |
 | 429 | A heavy run inside the cooldown; `Retry-After: <seconds>` (an integer, at least 1) | Wait `Retry-After` seconds before retrying. |
 
 The gate runs before the route itself, so 403 and 401 come first. Among the
@@ -118,6 +120,29 @@ actions are disabled. Use it to validate a token before storing it.
 - `"operator_enabled": true|false`: whether a usable token is configured on this
   deployment. It says nothing about the token itself. If both are false, a client
   can hide its controls.
+
+## Runs in `GET /api/v1/status`
+
+The `pipeline_*` fields describe the run that is going on or the last one since the server started.
+A restart of the server ends a run and clears them, whether the restart comes from a deployment or
+because the server ran out of memory. Two fields outlive it. The server keeps them in
+`data/cache/last_run.json`:
+
+- `last_run`: when the most recent complete run ended.
+- `unfinished_run`: the most recent run if it failed or was cut off, with its start, the step it had
+  reached and the error. If `error` is null, the server restarted in the middle of it. The lists are
+  then still those of the run before. It is null while a run is going on and after a complete one.
+
+`pipeline_result` says what the last run since the server started did: `trained` (the model, and all
+scores with it), `scored` (all titles, with the model there was), `unchanged` (nothing, because
+scores existed and it was a plain run) or `refused` (nothing, because `imdb_url` leads to another
+person's ratings or to none). It is null while the run is going on and if it failed.
+
+The last two kinds of runs change neither `last_run` nor `unfinished_run`, and nor does a run that
+could not get the ratings from `imdb_url`, for instance because IMDb did not answer. Why it brought
+nothing is in `pipeline_error` until the next run starts. That is for whoever started it: the page
+shows it to nobody else. It knows its own run by the start time, which is `started_at` in the answer
+to `POST /recommendations/start` and `pipeline_started_at` here.
 
 ## Public routes
 
@@ -159,7 +184,8 @@ token is needed):
 curl -X POST "https://<host>/imdb/api/v1/recommendations/start?force=true"
 ```
 
-Then poll `GET /imdb/api/v1/status` until `pipeline_running` is false.
+Then poll `GET /imdb/api/v1/status` until `pipeline_running` is false. `unfinished_run` must be
+null and `last_run` later than the start.
 
 ## After deploying the rating model
 
@@ -183,9 +209,10 @@ see the old scores, possibly with animated films and series that the old code le
    curl -X POST "https://<host>/imdb/api/v1/recommendations/start?retrain=true"
    ```
 
-   Then poll `GET /imdb/api/v1/status` until `pipeline_running` is false. `pipeline_error` must be
-   null and `last_run` must be set. If the run failed, visitors keep the old lists. A restart of the
-   server, for example by another deployment, ends the run too. Then both are null: start it again.
+   Then poll `GET /imdb/api/v1/status` until `pipeline_running` is false. `unfinished_run` must be
+   null and `last_run` later than the start. If the run failed, visitors keep the old lists. A restart
+   of the server, for example by another deployment, ends the run too. Then `unfinished_run` has no
+   `error`: start it again.
 
 Visitors read the old lists until the new ones are complete, also while a run saves its results: it
 writes them to a second file next to `scored_candidates.db` (about 300 MB, the name ends in `.tmp`)

@@ -1,6 +1,7 @@
 import logging
 import math
 import os
+import re
 import threading
 import time
 from datetime import UTC, datetime
@@ -14,6 +15,7 @@ from app.models.schemas import (
     RecommendationFilters,
     RecommendationResponse,
 )
+from app.services import run_record
 from app.services.candidates import (
     download_datasets,
     load_candidates_from_datasets,
@@ -21,6 +23,7 @@ from app.services.candidates import (
 )
 from app.services.dismissed import get_dismissed_ids
 from app.services.ingest import (
+    ForeignRatingsError,
     check_whose_ratings,
     get_seen_imdb_ids,
     load_seen_ledger,
@@ -34,7 +37,13 @@ from app.services.model import (
     train_taste_model,
 )
 from app.services.recommend import build_recommendations
-from app.services.scrape import fetch_imdb_ratings_csv, save_ratings_csv
+from app.services.scrape import (
+    USER_ID_PATTERN,
+    WrongAddressError,
+    check_address,
+    fetch_imdb_ratings_csv,
+    save_ratings_csv,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -46,19 +55,20 @@ _state: dict = {
     "taste_profile": None,
     "titles": None,
     "seen_ids": None,
-    "last_run": None,
 }
 
 # Progress of the current or most recent pipeline run, sync or async. Guarded by
 # _progress_lock so HTTP handlers can read status without waiting on a run.
 # _progress["running"] is also the single-flight slot: _claim_run_slot() sets it
-# atomically, so at most one run (sync or async) executes at a time.
+# atomically, so at most one run (sync or async) executes at a time. A restart
+# forgets all of it; run_record keeps on disk what has to outlive one.
 _progress_lock = threading.Lock()
 _progress: dict = {
     "running": False,
     "step": None,
     "step_label": None,
     "error": None,
+    "result": None,
     "started_at": None,
     "finished_at": None,
 }
@@ -115,8 +125,10 @@ def is_heavy_run(retrain: bool, imdb_url: str | None, force: bool) -> bool:
     return bool(retrain or force or imdb_url is not None)
 
 
-def _claim_run_slot(heavy: bool) -> None:
+def _claim_run_slot(heavy: bool) -> str:
     """Atomically claim the single pipeline slot, or raise without side effects.
+
+    Returns the start time, by which ``get_progress()`` names the run.
 
     Raises PipelineBusyError while any run is in progress, and
     PipelineCooldownError for a heavy run within the cooldown of the last
@@ -135,30 +147,53 @@ def _claim_run_slot(heavy: bool) -> None:
                 if remaining > 0:
                     raise PipelineCooldownError(max(1, math.ceil(remaining)))
             _last_heavy_start = now
+        started_at = datetime.now(UTC).isoformat()
         _progress.update(
             running=True,
             step=1,
             step_label="Starting…",
             error=None,
-            started_at=datetime.now(UTC).isoformat(),
+            result=None,
+            started_at=started_at,
             finished_at=None,
         )
+        return started_at
 
 
 def _release_run_slot(error: str | None) -> None:
     """Record how the run ended and free the slot."""
-    _set_progress(
-        running=False,
-        step=None,
-        step_label=None if error else "Complete",
-        error=error,
-        finished_at=datetime.now(UTC).isoformat(),
-    )
+    try:
+        run_record.end(error)
+    finally:
+        _set_progress(
+            running=False,
+            step=None,
+            step_label=None if error else "Complete",
+            error=error,
+            finished_at=datetime.now(UTC).isoformat(),
+        )
+
+
+def _failure_text(e: BaseException, imdb_url: str | None) -> str:
+    """What /status, which everybody can read, says about a failed run: not whose ratings it was
+    fetching."""
+    text = str(e) or type(e).__name__
+    if imdb_url:
+        for address in (imdb_url, repr(imdb_url)[1:-1]):
+            text = text.replace(address, "(hidden)")
+        # IMDb knows a user by two numbers and may answer with the one that was not asked for.
+        text = re.sub(rf"\b(?:{USER_ID_PATTERN.pattern})", "(hidden)", text, flags=re.IGNORECASE)
+    return text
 
 
 def _set_progress(**kwargs) -> None:
     with _progress_lock:
         _progress.update(kwargs)
+
+
+def _enter_step(step: int, label: str) -> None:
+    _set_progress(step=step, step_label=label)
+    run_record.note_step(step, label)
 
 
 def get_progress() -> dict:
@@ -172,14 +207,18 @@ def start_pipeline_async(
     filters: RecommendationFilters | None = None,
     imdb_url: str | None = None,
     force: bool = False,
-) -> None:
+) -> str:
     """Kick off the pipeline in a background thread and return at once.
 
-    Raises PipelineBusyError if a run (sync or async) is already in progress and
-    PipelineCooldownError if a heavy run is refused by the cooldown; nothing is
-    started in either case. Progress can be polled via ``get_progress()``.
+    Returns the start time, by which ``get_progress()`` names the run.
+
+    Raises WrongAddressError for an address that names no user of IMDb, PipelineBusyError
+    if a run (sync or async) is already in progress and PipelineCooldownError if a heavy
+    run is refused by the cooldown; nothing is started in these cases.
     """
-    _claim_run_slot(is_heavy_run(retrain, imdb_url, force))
+    if imdb_url:
+        check_address(imdb_url)  # a typing error is no run: no cooldown, nothing in /status
+    started_at = _claim_run_slot(is_heavy_run(retrain, imdb_url, force))
 
     def _run() -> None:
         error = None
@@ -187,7 +226,7 @@ def start_pipeline_async(
             _execute_pipeline(retrain=retrain, filters=filters, imdb_url=imdb_url, force=force)
         except BaseException as e:  # record any failure; it only ends this thread
             logger.exception("Async pipeline failed")
-            error = str(e) or type(e).__name__
+            error = _failure_text(e, imdb_url)
         finally:
             _release_run_slot(error)
 
@@ -196,6 +235,7 @@ def start_pipeline_async(
     except BaseException:
         _release_run_slot("could not start the pipeline thread")
         raise
+    return started_at
 
 
 def run_pipeline(
@@ -206,16 +246,18 @@ def run_pipeline(
 ) -> RecommendationResponse:
     """Run the pipeline synchronously and return its recommendations.
 
-    Shares the single run slot with ``start_pipeline_async``: raises
-    PipelineBusyError at once when a run is in progress (instead of queueing
-    behind it) and PipelineCooldownError for a heavy run inside the cooldown.
+    Shares the single run slot with ``start_pipeline_async`` and refuses for the
+    same reasons: raises PipelineBusyError at once when a run is in progress
+    instead of queueing behind it.
     """
+    if imdb_url:
+        check_address(imdb_url)
     _claim_run_slot(is_heavy_run(retrain, imdb_url, force))
     error = None
     try:
         return _execute_pipeline(retrain=retrain, filters=filters, imdb_url=imdb_url, force=force)
     except BaseException as e:
-        error = str(e) or type(e).__name__
+        error = _failure_text(e, imdb_url)
         raise
     finally:
         _release_run_slot(error)
@@ -251,24 +293,35 @@ def _execute_pipeline(
     if not is_heavy_run(retrain, imdb_url, force):
         if has_scored_results():
             logger.info("Scored DB already populated and no new data — returning cached results")
-            return get_recommendations_from_db(filters=filters)
+            response = get_recommendations_from_db(filters=filters)
+            _set_progress(result="unchanged")
+            return response
 
+    run_record.begin(retrain)
     pipeline_start = time.perf_counter()
     settings = get_settings()
     logger.info("Pipeline started (retrain=%s, filters=%s)", retrain, filters is not None)
 
     # Step 1: Ingest
     if imdb_url:
-        _set_progress(step=1, step_label="Fetching your IMDB ratings…")
+        _enter_step(1, "Fetching your IMDB ratings…")
     else:
-        _set_progress(step=1, step_label="Loading your watchlist…")
+        _enter_step(1, "Loading your watchlist…")
     logger.info("Step 1/4: Ingesting watchlist")
     t0 = time.perf_counter()
     if imdb_url:
         logger.info("Step 1/4: Fetching ratings CSV from IMDB URL")
-        csv_content = fetch_imdb_ratings_csv(imdb_url)
-        titles = load_watchlist(csv_content=csv_content)
-        check_whose_ratings({t.imdb_id: t.user_rating for t in titles})
+        try:
+            csv_content = fetch_imdb_ratings_csv(imdb_url)
+            titles = load_watchlist(csv_content=csv_content)
+            check_whose_ratings({t.imdb_id: t.user_rating for t in titles})
+        except Exception as e:
+            # Nothing has changed, and on an open deployment the address may be anybody's. So this
+            # is for whoever started the run, and no news for the others.
+            run_record.withdraw()
+            if isinstance(e, (WrongAddressError, ForeignRatingsError)):
+                _set_progress(result="refused")
+            raise
         watchlist_path = PROJECT_ROOT / settings.data.watchlist_path
         save_ratings_csv(csv_content, watchlist_path)
     else:
@@ -291,7 +344,7 @@ def _execute_pipeline(
     )
 
     # Step 2: Load candidates (before model so we get rated person data for taste)
-    _set_progress(step=2, step_label="Loading candidates from IMDB datasets…")
+    _enter_step(2, "Loading candidates from IMDB datasets…")
     logger.info("Step 2/4: Loading candidates from IMDB datasets")
     t0 = time.perf_counter()
     candidates, rated_actors, rated_writers, rated_composers, rated_cinematographers = (
@@ -312,10 +365,7 @@ def _execute_pipeline(
         )
 
     # Step 3: Train or load model
-    _set_progress(
-        step=3,
-        step_label=("Training taste model…" if retrain else "Preparing taste model…"),
-    )
+    _enter_step(3, "Training taste model…" if retrain else "Preparing taste model…")
     logger.info("Step 3/4: Preparing taste model (retrain=%s)", retrain)
     t0 = time.perf_counter()
     loaded = None if retrain else load_taste_model()
@@ -367,7 +417,7 @@ def _execute_pipeline(
         )
 
     # Step 4: Score and recommend
-    _set_progress(step=4, step_label="Scoring and ranking titles…")
+    _enter_step(4, "Scoring and ranking titles…")
     logger.info("Step 4/4: Scoring and ranking %d candidates", len(candidates))
     t0 = time.perf_counter()
     response, scored, _importances = build_recommendations(
@@ -457,8 +507,10 @@ def _execute_pipeline(
         taste_profile=taste,
         titles=titles,
         seen_ids=seen_ids,
-        last_run=datetime.now(UTC).isoformat(),
     )
+    # The new results are in place. What follows is tidying up, and a restart during it must not
+    # make this a run that was cut off.
+    run_record.end()
     if loaded is None or index_is_older_than_model():
         # T2.7: the index behind Find similar was made with another model, before this run or
         # before one that trained and then failed. Not dropped until the new titles are in place,
@@ -468,6 +520,7 @@ def _execute_pipeline(
 
     total = time.perf_counter() - pipeline_start
     logger.info("Pipeline finished in %.2fs", total)
+    _set_progress(result="trained" if loaded is None else "scored")
     return response
 
 
@@ -658,7 +711,7 @@ def get_pipeline_status() -> PipelineStatus:
         rated_titles_count=len(_state["titles"]) if _state["titles"] else 0,
         candidates_count=get_scored_count(),
         model_trained=_state["model"] is not None,
-        last_run=_state["last_run"],
+        last_run=run_record.last_success(),
         datasets_ready=_datasets_ready(),
         datasets_downloading=is_datasets_downloading(),
         watchlist_ready=watchlist_path.exists() and watchlist_path.stat().st_size > 0,
@@ -668,6 +721,8 @@ def get_pipeline_status() -> PipelineStatus:
         pipeline_step_label=progress["step_label"],
         pipeline_error=progress["error"],
         pipeline_started_at=progress["started_at"],
+        pipeline_result=progress["result"],
+        unfinished_run=run_record.unfinished(),
         operator_enabled=operator_enabled(),
         open_to_everyone=open_to_everyone(),
     )

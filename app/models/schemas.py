@@ -1,3 +1,5 @@
+from typing import Literal
+
 from pydantic import BaseModel, Field
 
 
@@ -392,6 +394,18 @@ class RecommendationResponse(BaseModel):
     )
 
 
+class UnfinishedRun(BaseModel):
+    """The most recent pipeline run, when it did not get as far as new results."""
+
+    started_at: str = Field(description="ISO 8601 UTC timestamp of the start.")
+    retrain: bool = Field(description="Whether the run was started to train the model.")
+    step: int | None = Field(description="The step (1-4) it had reached.")
+    step_label: str | None = Field(description="Human-readable label of that step.")
+    error: str | None = Field(
+        description="Why it failed; null when it was cut off because the server restarted."
+    )
+
+
 class PipelineStatus(BaseModel):
     """Snapshot of the current pipeline state."""
 
@@ -409,7 +423,10 @@ class PipelineStatus(BaseModel):
     )
     last_run: str | None = Field(
         default=None,
-        description="ISO 8601 UTC timestamp of the most recent pipeline run.",
+        description=(
+            "ISO 8601 UTC timestamp of the end of the most recent complete pipeline run, "
+            "also if the server has restarted since."
+        ),
         examples=["2026-04-05T14:23:00+00:00"],
     )
     datasets_ready: bool = Field(
@@ -448,7 +465,29 @@ class PipelineStatus(BaseModel):
     )
     pipeline_started_at: str | None = Field(
         default=None,
-        description="ISO 8601 timestamp when the current/most-recent pipeline run began.",
+        description=(
+            "ISO 8601 timestamp when the current/most-recent pipeline run began. "
+            "Null after a restart, also if one was going on when the server stopped."
+        ),
+    )
+    pipeline_result: Literal["trained", "scored", "unchanged", "refused"] | None = Field(
+        default=None,
+        description=(
+            "What the most recent run since the server started has done: trained the model "
+            "and scored every title, scored them with the model there was, or nothing, "
+            "because results existed and none of retrain, force and imdb_url was asked for "
+            "(unchanged), or because imdb_url leads to no ratings or to another person's "
+            "(refused). Null while the run is going on, when it failed and after a restart."
+        ),
+    )
+    unfinished_run: UnfinishedRun | None = Field(
+        default=None,
+        description=(
+            "The most recent run if it failed or was cut off, kept across restarts until "
+            "another run completes. The results are then still those of the run before it. "
+            "A run that ended as unchanged or refused does not count, and nor does one that "
+            "could not get the ratings from imdb_url."
+        ),
     )
     operator_enabled: bool = Field(
         default=False,

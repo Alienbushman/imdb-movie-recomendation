@@ -2,6 +2,7 @@ import csv
 import io
 import json
 import logging
+import math
 import os
 import re
 import subprocess
@@ -9,11 +10,13 @@ import threading
 import time
 from pathlib import Path
 
+from playwright.sync_api import Error as PlaywrightError
+from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 from playwright.sync_api import sync_playwright
 
 logger = logging.getLogger(__name__)
 
-_USER_ID_PATTERN = re.compile(r"ur\d+|p\.[a-z0-9]{8,}", re.IGNORECASE)
+USER_ID_PATTERN = re.compile(r"ur\d+|p\.[a-z0-9]{8,}", re.IGNORECASE)
 
 _PLAYWRIGHT_ARGS = ["--disable-blink-features=AutomationControlled"]
 # Extra flags required in Docker (no hardware GPU, /dev/shm is limited)
@@ -27,6 +30,17 @@ _WEBDRIVER_PATCH = 'Object.defineProperty(navigator, "webdriver", {get: () => un
 
 # Delay between page navigations to avoid IMDB rate-limiting.
 _PAGE_DELAY = 1.5  # seconds
+
+# IMDB lists the newest 2250 ratings at most, 250 on a page, while it reports the real total.
+_MOST_LISTED = 2250
+_PAGE_SIZE = 250
+
+# How long to wait for the scores of a page, which the browser fetches after the titles.
+_SCORES_TIMEOUT = 15.0  # seconds
+
+# How often a page of the list is asked for again, and what can have come of it.
+_MAX_RETRIES = 2
+_FAILURES = ("missing", "blocked", "error", "timeout", "no answer", "no titles", "no scores")
 
 # ── Docker / Xvfb helpers ────────────────────────────────────────────────────
 
@@ -59,6 +73,11 @@ def _start_xvfb_if_needed() -> None:
         os.environ["DISPLAY"] = ":99"
 
 
+class WrongAddressError(ValueError):
+    """An address that leads to no ratings: it names no user of IMDb, or one whom IMDb does not
+    know or lists no ratings of."""
+
+
 def _extract_user_id(imdb_url: str) -> str:
     """Extract IMDB user ID from a URL or raw ID string.
 
@@ -68,24 +87,29 @@ def _extract_user_id(imdb_url: str) -> str:
       - Short URL:  imdb.com/user/ur38228117
       - Raw ID:     ur38228117 or p.arvu7rnrmdgia6petxotlpd7da
 
-    Raises ValueError if no valid user ID found.
+    Raises WrongAddressError if no valid user ID found.
     """
-    match = _USER_ID_PATTERN.search(imdb_url)
+    match = USER_ID_PATTERN.search(imdb_url)
     if not match:
-        raise ValueError(
-            f"No valid IMDB user ID found in: {imdb_url!r}. "
-            "Expected 'ur' followed by digits (e.g. ur38228117) "
-            "or 'p.' followed by alphanumerics (e.g. p.arvu7rnrmdgia6petxotlpd7da)."
+        raise WrongAddressError(
+            f"No valid IMDB user ID found in: {imdb_url!r}. Expected an address such as "
+            "https://www.imdb.com/user/ur.../ratings/ or https://www.imdb.com/user/p..../ratings/."
         )
     return match.group()
+
+
+def check_address(imdb_url: str) -> None:
+    """Raise WrongAddressError if the address names no user of IMDb."""
+    _extract_user_id(imdb_url)
 
 
 def _wait_for_real_page(page, timeout_s: float = 60.0) -> str:
     """Wait for the IMDB page to load past the WAF challenge.
 
-    Polls every second until one of three outcomes:
+    Polls every second until one of these outcomes:
       - ``__NEXT_DATA__`` appears → return ``"ok"``
-      - Page title contains ``403`` or ``404`` → return ``"blocked"``
+      - Page title contains ``404`` → return ``"missing"``
+      - Page title contains ``403`` → return ``"blocked"``
       - Page title contains ``503`` or ``Error`` → return ``"error"``
       - Timeout → return ``"timeout"``
 
@@ -111,7 +135,9 @@ def _wait_for_real_page(page, timeout_s: float = 60.0) -> str:
         except Exception:
             time.sleep(1)
             continue
-        if "403" in title or "404" in title:
+        if "404" in title:
+            return "missing"
+        if "403" in title:
             return "blocked"
         if "503" in title or "Error" in title:
             return "error"
@@ -130,13 +156,59 @@ def _extract_page_data(page) -> tuple[list[dict], dict, int]:
     if not match:
         return [], {}, 0
 
-    data = json.loads(match.group(1))
-    props = data["props"]["pageProps"]
-    search = props.get("mainColumnData", {}).get("advancedTitleSearch", {})
-    edges = search.get("edges", [])
-    page_info = search.get("pageInfo", {})
-    total = search.get("total", 0)
-    return edges, page_info, total
+    try:
+        props = json.loads(match.group(1))["props"]["pageProps"]
+    except (ValueError, LookupError, TypeError):
+        return [], {}, 0
+    search = (props.get("mainColumnData") or {}).get("advancedTitleSearch") or {}
+    return search.get("edges") or [], search.get("pageInfo") or {}, search.get("total") or 0
+
+
+def _title_ids(edges: list[dict]) -> set[str]:
+    return {edge.get("node", {}).get("title", {}).get("id") for edge in edges}
+
+
+def _wait_for_scores(page, edges: list[dict], scores: dict[str, dict]) -> bool:
+    """Wait until the scores of a page's titles are in ``scores``. False if they did not come,
+    apart from single ones.
+
+    ``networkidle`` is not enough on a slow machine: the page may ask for them only after the
+    network has been quiet for a moment.
+    """
+    ids = _title_ids(edges)
+    deadline = time.monotonic() + _SCORES_TIMEOUT
+    while not ids <= scores.keys() and time.monotonic() < deadline:
+        page.wait_for_timeout(250)
+    missing = len(ids - scores.keys())
+    return missing <= len(ids) // 10 or missing == 1 < len(ids)
+
+
+def _read_page(
+    page, url: str, timeout: float, scores: dict[str, dict], seen: set[str]
+) -> tuple[str, list[dict], dict, int]:
+    """Load a page of the list and wait for its scores, which arrive in ``scores``.
+
+    Returns what came of it and what ``_extract_page_data`` found. Besides the outcomes of
+    ``_wait_for_real_page`` there are:
+      - The browser could not load the page → ``"no answer"``, or ``"timeout"`` as above
+      - No titles, or none but those of the pages before (``seen``) → ``"no titles"``
+      - The scores did not come → ``"no scores"``
+    """
+    try:
+        page.goto(url, timeout=int(timeout * 1000))
+        status = _wait_for_real_page(page, timeout)
+        if status != "ok":
+            return status, [], {}, 0
+        edges, page_info, total = _extract_page_data(page)
+        if _title_ids(edges) <= seen:
+            status = "no titles"
+        elif not _wait_for_scores(page, edges, scores):
+            status = "no scores"
+        return status, edges, page_info, total
+    except PlaywrightError as e:
+        logger.warning("The browser could not load %s: %s", url, str(e).partition("\n")[0])
+        status = "timeout" if isinstance(e, PlaywrightTimeoutError) else "no answer"
+        return status, [], {}, 0
 
 
 def _extract_title_type(type_id: str) -> str:
@@ -257,8 +329,8 @@ def fetch_imdb_ratings_csv(imdb_url: str, timeout: float = 120.0) -> str:
         CSV content as a string (same format as IMDB's legacy export)
 
     Raises:
-        ValueError: Invalid URL or user ID format
-        RuntimeError: Ratings page inaccessible (private, not found, etc.)
+        WrongAddressError: No user ID in the address, no such user, or no ratings listed
+        RuntimeError: IMDB did not answer, or not to the end
     """
     user_id = _extract_user_id(imdb_url)
     ratings_url = f"https://www.imdb.com/user/{user_id}/ratings/"
@@ -303,7 +375,7 @@ def fetch_imdb_ratings_csv(imdb_url: str, timeout: float = 120.0) -> str:
                     ):
                         body = response.json()
                         for t in body.get("data", {}).get("titles", []):
-                            rating = t.get("otherUserRating")
+                            rating = t and t.get("otherUserRating")
                             if rating and t.get("id"):
                                 user_ratings_by_id[t["id"]] = rating
                 except Exception:
@@ -311,15 +383,43 @@ def fetch_imdb_ratings_csv(imdb_url: str, timeout: float = 120.0) -> str:
 
             page.on("response", _capture_ratings)
 
-            # Load first page
-            logger.info("Scraping IMDB ratings for user %s", user_id)
-            page.goto(ratings_url, timeout=int(timeout * 1000))
-            status = _wait_for_real_page(page, timeout)
+            seen: set[str] = set()  # the titles of the pages before
 
+            def _read(page_num: int, again: tuple[str, ...]) -> tuple[str, list[dict], dict, int]:
+                """Read a page of the list, up to three times if one of ``again`` comes of it."""
+                logger.info("Scraping page %d...", page_num)
+                # IMDB supports SSR pagination via ?page=N query param;
+                # the previously-used ?paginationToken= is ignored and returns page 1.
+                url = ratings_url if page_num == 1 else f"{ratings_url}?page={page_num}"
+                for retry in range(1, _MAX_RETRIES + 1):
+                    found = _read_page(page, url, timeout, user_ratings_by_id, seen)
+                    if found[0] not in again:
+                        return found
+                    wait = 5 * retry
+                    logger.warning(
+                        "Page %d: got %s, retrying in %ds (%d/%d)",
+                        page_num,
+                        found[0],
+                        wait,
+                        retry,
+                        _MAX_RETRIES,
+                    )
+                    time.sleep(wait)
+                return _read_page(page, url, timeout, user_ratings_by_id, seen)
+
+            # The first page shows if the address is right, and a wrong one is refused at once.
+            logger.info("Scraping IMDB ratings for user %s", user_id)
+            status, edges, page_info, total = _read(1, again=("no answer", "no scores"))
+
+            if status == "missing":
+                raise WrongAddressError(
+                    f"IMDB has no ratings page for {user_id}. The user may not exist."
+                )
             if status == "blocked":
                 raise RuntimeError(
-                    f"Could not access ratings page for {user_id}. "
-                    "The user may not exist or ratings may be private."
+                    f"IMDB refused to show the ratings page for {user_id}. "
+                    "The ratings may be private, or IMDB is blocking automated requests. "
+                    "Try again later, or upload the CSV manually."
                 )
             if status == "error":
                 raise RuntimeError(
@@ -327,34 +427,30 @@ def fetch_imdb_ratings_csv(imdb_url: str, timeout: float = 120.0) -> str:
                     "You may have been rate-limited. "
                     "Wait a few minutes and try again, or upload the CSV manually."
                 )
-            if status == "timeout":
+            if status in ("timeout", "no answer"):
                 raise RuntimeError(
-                    "Timed out waiting for IMDB to load. "
+                    "IMDB's page could not be loaded, or not in time. "
                     "IMDB may be down or blocking automated requests. "
                     "Try again later, or upload the CSV manually."
                 )
+            if status == "no titles" and page_info and not total:
+                raise WrongAddressError(
+                    f"No ratings found for user {user_id}. "
+                    "The ratings may be private or the user has no ratings."
+                )
+            if status != "ok":
+                # Titles without the scores, which come separately, or a page that is built
+                # differently than it used to be: neither is the fault of the address.
+                raise RuntimeError(
+                    f"Could not read any ratings from IMDB's page for {user_id}. "
+                    "Try again later, or upload the CSV manually."
+                )
 
-            total_expected = 0
+            logger.info("Total ratings reported by IMDB: %d", total)
             page_num = 1
-            max_retries = 2
 
             while True:
-                logger.info("Scraping page %d...", page_num)
-                edges, page_info, total = _extract_page_data(page)
-
-                if total and not total_expected:
-                    total_expected = total
-                    logger.info("Total ratings reported by IMDB: %d", total_expected)
-
-                if not edges:
-                    logger.info(
-                        "No data on page %d — collected %d/%d rows",
-                        page_num,
-                        len(all_rows),
-                        total_expected,
-                    )
-                    break
-
+                seen |= _title_ids(edges)
                 for edge in edges:
                     title_data = edge.get("node", {})
                     imdb_id = title_data.get("title", {}).get("id", "")
@@ -370,63 +466,36 @@ def fetch_imdb_ratings_csv(imdb_url: str, timeout: float = 120.0) -> str:
                     len(all_rows),
                 )
 
-                if not page_info.get("hasNextPage"):
-                    if total_expected and len(all_rows) < total_expected:
-                        # IMDB's paginated view stops at 2250 while still
-                        # reporting the real total, so the oldest ratings are
-                        # missing. The seen-ID ledger keeps them excluded.
-                        logger.warning(
-                            "IMDB stopped paginating at %d of %d ratings; the oldest "
-                            "are missing from this import and are kept out of "
-                            "recommendations by the seen-ID ledger",
-                            len(all_rows),
-                            total_expected,
-                        )
-                    break
-                if total_expected and len(all_rows) >= total_expected:
+                if not page_info.get("hasNextPage") or (total and len(all_rows) >= total):
                     break
 
-                # Navigate to next page with rate-limit delay.
-                # IMDB supports SSR pagination via ?page=N query param;
-                # the previously-used ?paginationToken= is ignored and returns page 1.
                 time.sleep(_PAGE_DELAY)
                 page_num += 1
-                next_url = f"{ratings_url}?page={page_num}"
-
-                retries = 0
-                while retries <= max_retries:
-                    page.goto(next_url, timeout=int(timeout * 1000))
-                    nav_status = _wait_for_real_page(page, timeout)
-                    if nav_status == "ok":
-                        break
-                    retries += 1
-                    if retries <= max_retries:
-                        wait = 5 * retries
-                        logger.warning(
-                            "Page %d: got %s, retrying in %ds (%d/%d)",
-                            page_num,
-                            nav_status,
-                            wait,
-                            retries,
-                            max_retries,
-                        )
-                        time.sleep(wait)
-                else:
-                    logger.warning(
-                        "Page %d: failed after %d retries — stopping with %d rows",
-                        page_num,
-                        max_retries,
-                        len(all_rows),
+                last_page = math.ceil(min(total or _MOST_LISTED, _MOST_LISTED) / _PAGE_SIZE)
+                beyond = page_num > last_page
+                status, edges, page_info, later = _read(page_num, () if beyond else _FAILURES)
+                total = total or later
+                if status != "ok" and beyond:
+                    break  # announced, but the list is complete
+                if status != "ok":
+                    # A part of the list would replace the complete one, or pass for
+                    # another person's.
+                    raise RuntimeError(
+                        f"IMDB's list broke off after {len(all_rows)} ratings, so nothing was "
+                        "changed. Wait a few minutes and try again, or upload the CSV manually."
                     )
-                    break
+
+            if len(all_rows) < total:
+                logger.warning(
+                    "IMDB listed %d of the %d ratings it counts, the newest %d at most. The "
+                    "others stay out of the recommendations only if an earlier import had them "
+                    "(seen-ID ledger): upload IMDB's complete export once for the rest",
+                    len(all_rows),
+                    total,
+                    _MOST_LISTED,
+                )
         finally:
             browser.close()
-
-    if not all_rows:
-        raise RuntimeError(
-            f"No ratings found for user {user_id}. "
-            "The ratings may be private or the user has no ratings."
-        )
 
     # Paginated IMDB responses can overlap across pages — keep the last
     # occurrence per imdb_id so the newest rating wins on repeats.
