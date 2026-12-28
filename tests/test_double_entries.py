@@ -158,8 +158,13 @@ def test_find_similar_leaves_out_a_work_dismissed_under_either_entry(ask, known)
     ask(dismissed={known})
     answer = find_similar(OTHER, None, 10, None)
     assert (answer.results, answer.total_candidates) == ([], 0)
-    ask(dismissed={known}, seen={ORIGINAL})  # rated in the meantime
+    ask(dismissed={known}, seen={known})  # rated in the meantime
     assert [r.is_rated for r in find_similar(OTHER, None, 10, None).results] == [True]
+
+
+def test_a_work_that_find_similar_marks_as_seen_can_be_dismissed(ask):
+    ask(seen={ORIGINAL}, dismissed={AMERICAN})
+    assert find_similar(OTHER, None, 10, None).results == []
 
 
 def test_the_second_opinion_is_asked_about_a_work_once(ask, tmp_path, monkeypatch):
@@ -237,3 +242,16 @@ def test_all_entries_of_a_rated_work_count_as_seen_on_a_persons_page(ask, entrie
     assert total == 1
     assert {row["imdb_id"] for row in rows} == shown
     assert all((row["is_rated"], row["predicted_score"]) == (1, 8) for row in rows)
+
+
+@pytest.mark.parametrize("ratings", [(5, 9), (9, 5)])
+def test_an_unrated_entry_has_the_rating_of_the_entry_it_stands_for(ask, ratings):
+    first, second, third = next(work for work in WORKS if len(work) == 3)
+    given = dict(zip((first, second), ratings, strict=True))
+    store.save_scored([(_series(third, 8.0), 8.4)])
+    store.write_rated_titles(
+        [_rated(i).model_copy(update={"user_rating": rating}) for i, rating in given.items()]
+    )
+    total, rows = _page_of_a_person_in([first, second, third])
+    assert (total, len(rows)) == (2, 3)  # both ratings stay
+    assert all(row["predicted_score"] == given[row["work"]] for row in rows)

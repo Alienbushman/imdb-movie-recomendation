@@ -955,9 +955,10 @@ def query_titles_by_person(
         conn.close()
 
     # The dismissed IDs are out already (json_each, scored branch only), the other entries of
-    # their works follow here. Rated rows must stay: the seen-ID ledger is exactly the rated IDs.
+    # their works follow here. Rated rows must stay, although the seen-ID ledger holds them too.
     rated_here = {work_of(row["imdb_id"]): row["imdb_id"] for row in rows if row["is_rated"]}
     rating_of = {work_of(imdb_id): rating for imdb_id, rating in ratings.items()}
+    rating_of |= {work: ratings[imdb_id] for work, imdb_id in rated_here.items()}
     dismissed = {work_of(imdb_id) for imdb_id in dismissed_ids or ()}
     titles = []
     for title in map(dict, rows):

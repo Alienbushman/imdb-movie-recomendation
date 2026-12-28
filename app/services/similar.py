@@ -343,7 +343,7 @@ def find_similar(
     elif include_rated is False:
         scored = [(s, r) for s, r in scored if work_of(r["imdb_id"]) not in rated_works]
 
-    dismissed = (i for i in get_dismissed_ids() if work_of(i) not in rated_works)
+    dismissed = get_dismissed_ids() - rated_ids
     scored = list(once_each(scored, lambda x: x[1]["imdb_id"], taken=[imdb_id, *dismissed]))
 
     # Build results
