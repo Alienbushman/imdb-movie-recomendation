@@ -51,7 +51,6 @@ logger = logging.getLogger(__name__)
 _state: dict = {
     "model": None,
     "feature_names": None,
-    "mae": None,
     "taste_profile": None,
     "titles": None,
     "seen_ids": None,
@@ -503,7 +502,6 @@ def _execute_pipeline(
     _state.update(
         model=model,
         feature_names=feature_names,
-        mae=mae,
         taste_profile=taste,
         titles=titles,
         seen_ids=seen_ids,
@@ -550,7 +548,8 @@ def get_recommendations_from_db(
     model = _state["model"]
     feature_names = _state["feature_names"]
     taste = _state["taste_profile"]
-    mae = _state["mae"]
+    # Saved with the model, so neither a restart nor a run without training loses it
+    mae = ((load_model_bundle() or {}).get("metrics") or {}).get("mae")
 
     rated_titles = _state["titles"]
     if not rated_titles:

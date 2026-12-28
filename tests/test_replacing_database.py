@@ -395,6 +395,16 @@ def test_a_list_request_does_not_bring_back_the_ratings_of_the_run_before(db, ru
     assert [t.imdb_id for t in pipeline._state["titles"]] == ["tt_just_rated"]
 
 
+@pytest.mark.parametrize("after", ["a restart", "a run without training"])
+def test_the_lists_still_tell_how_far_off_the_saved_model_was(db, run, monkeypatch, after):
+    monkeypatch.setattr(model, "get_feature_importances", lambda *a: {})
+    monkeypatch.setattr(model, "load_model_bundle", lambda: {"metrics": {"mae": 1.1174}})
+    run()
+    if after == "a restart":
+        pipeline._state.update(dict.fromkeys(pipeline._state))
+    assert pipeline.get_recommendations_from_db().model_accuracy == 1.117
+
+
 def test_a_run_that_fails_while_saving_keeps_the_old_results(db, run, monkeypatch):
     def full(*args):
         raise sqlite3.OperationalError("database or disk is full")

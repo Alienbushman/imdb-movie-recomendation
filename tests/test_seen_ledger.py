@@ -22,7 +22,7 @@ def isolated(tmp_path, monkeypatch):
     monkeypatch.setattr(settings.access, "open_to_everyone", False)  # the operator uploads
     monkeypatch.setattr(settings.data, "cache_dir", str(tmp_path / "cache"))
     monkeypatch.setattr(settings.data, "watchlist_path", str(tmp_path / "watchlist.csv"))
-    for key in ("model", "feature_names", "taste_profile", "mae", "titles", "seen_ids"):
+    for key in ("model", "feature_names", "taste_profile", "titles", "seen_ids"):
         monkeypatch.setitem(pl._state, key, None)
     yield tmp_path
 
