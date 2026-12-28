@@ -207,6 +207,7 @@ app/                            # Python backend (FastAPI)
     plausibility.py             # Order by expected rating x chance of a pick
     second_opinion.py           # Mix in a language model's ratings from a local file
     recommend.py                # Score, filter, rank, and explain recommendations
+    double_entries.py           # Works that IMDb lists twice, shown once
     scored_store.py             # SQLite persistence for scored candidates
     dismissed.py                # Persistent dismiss list (JSON file)
     scrape.py                   # Fetches IMDB ratings CSV from user URL

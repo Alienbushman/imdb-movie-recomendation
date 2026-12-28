@@ -14,6 +14,7 @@ import app.services.scored_store as store
 from app.core.config import get_settings
 from app.models.schemas import CandidateTitle, RatedTitle
 from app.services import title_traits
+from app.services.double_entries import WORKS
 from app.services.features import (
     features_to_dataframe,
     rated_title_to_features,
@@ -305,6 +306,20 @@ def test_thumbs_on_unrated_titles_do_reach_the_model(cfg):
     titles = _titles(300)
     rows = _thumbs(titles, 1)[:60]
     assert _train(titles, rows)[3]["spearman"] != _train(titles)[3]["spearman"]
+
+
+def test_a_rating_replaces_the_dismissal_of_the_other_entry_of_a_work(cfg):
+    titles = _titles(300)
+    first, second = (
+        [t.model_copy(update={"imdb_id": work[n]}) for t, work in zip(titles, WORKS)]
+        for n in (0, 1)
+    )
+    rated = first + titles[len(WORKS) :]
+    rows = [
+        model_mod.ExtraTrainingRow(rated_title_to_features(t), 1.0, 1.0, "dismissal")
+        for t in second
+    ]
+    assert _train(rated, rows)[3]["spearman"] == _train(rated)[3]["spearman"]
 
 
 def test_a_held_out_title_has_no_description_that_only_rated_titles_get(monkeypatch):

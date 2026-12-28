@@ -51,6 +51,7 @@ import pandas as pd
 
 from app.core.config import PROJECT_ROOT, ModelConfig, get_settings
 from app.models.schemas import FeatureVector, RatedTitle, TasteProfile
+from app.services.double_entries import work_of
 from app.services.eval_metrics import (
     average_precision_at_k,
     mrr,
@@ -494,11 +495,11 @@ def train_taste_model(
     )
 
     # ------- Extra rows from dismissals + feedback (T2.8, T3.13) -------------
-    # A real rating replaces what a thumb or a dismissal said about the same title. Keeping
+    # A real rating replaces what a thumb or a dismissal said about the same work. Keeping
     # both would also tell the check below about titles it holds out.
-    rated_ids = {t.imdb_id for t in titles}
+    rated_works = {work_of(t.imdb_id) for t in titles}
     extra_training_rows = [
-        r for r in extra_training_rows or [] if r.feature_vector.imdb_id not in rated_ids
+        r for r in extra_training_rows or [] if work_of(r.feature_vector.imdb_id) not in rated_works
     ]
     if extra_training_rows:
         df_extra = features_to_dataframe([r.feature_vector for r in extra_training_rows])

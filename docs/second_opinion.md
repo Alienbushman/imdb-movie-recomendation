@@ -8,7 +8,8 @@ API key.
 The app never calls a language model. If `data/second_opinion.csv` exists, the next run mixes
 its ratings into the expected rating of the titles in it (`ranking.second_opinion_weight`,
 default 0.67). Without the file nothing changes. Titles that are not in the file keep the taste
-model's own rating.
+model's own rating, unless the file has another entry of the same work
+(`app/services/double_entries.py`).
 
 A language model rates more strictly than the taste model. The rating on the card keeps that. For
 the order, its ratings are first moved to the taste model's level. Otherwise a title would drop

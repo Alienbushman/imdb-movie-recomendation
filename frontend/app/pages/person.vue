@@ -2,7 +2,7 @@
 import { usePersonStore } from '../stores/person'
 import { useFiltersStore } from '../stores/filters'
 import type { PersonSearchResult, PersonTitleResult } from '../types'
-import { toPersonCardItem } from '../types'
+import { onePerWork, toPersonCardItem } from '../types'
 
 const person = usePersonStore()
 const filters = useFiltersStore()
@@ -50,7 +50,8 @@ const filteredResults = computed<PersonTitleResult[]>(() => {
   if (roleFilter.value !== 'any') {
     results = results.filter(r => r.roles.includes(roleFilter.value))
   }
-  return [...results].sort(
+  // Not before the filters: they may leave only one entry of a work
+  return onePerWork(results).sort(
     (a, b) => ((b[sortBy.value] ?? 0) as number) - ((a[sortBy.value] ?? 0) as number),
   )
 })

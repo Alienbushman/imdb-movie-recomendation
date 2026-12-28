@@ -170,6 +170,7 @@ export interface PersonSearchResult {
 
 export interface PersonTitleResult {
   imdb_id: string
+  work?: string // the same for the entries that IMDb has of one work, see onePerWork
   title: string
   year: number | null
   title_type: string
@@ -336,6 +337,20 @@ export function toCardItem(rec: Recommendation): CardDisplayItem {
     score_color: rec.predicted_score >= 8 ? 'success' : rec.predicted_score >= 7 ? 'warning' : 'error',
     extra_badges: [],
   }
+}
+
+/**
+ * IMDb lists some works twice. One title of each stays: the one whose ID the work has, if it is
+ * there, otherwise the first.
+ */
+export function onePerWork(titles: PersonTitleResult[]): PersonTitleResult[] {
+  const ids = new Set(titles.map(t => t.imdb_id))
+  const works = new Set<string>()
+  return titles.filter(({ imdb_id, work = imdb_id }) => {
+    const stays = !works.has(work) && (work === imdb_id || !ids.has(work))
+    if (stays) works.add(work)
+    return stays
+  })
 }
 
 export function toPersonCardItem(person: PersonTitleResult): CardDisplayItem {

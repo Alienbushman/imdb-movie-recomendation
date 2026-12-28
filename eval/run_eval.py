@@ -12,7 +12,8 @@ Usage:
 2. **Lists.** The model and the order of the lists are replayed at five past dates. Of the
    titles shown, how many did the user go on to rate 8 or higher, or 5 or lower? Compared with
    orders that need no taste model at all, such as the titles with the most votes. Left out:
-   titles under 1,000 votes, the lowest score shown, the diversity step, the second opinion.
+   titles under 1,000 votes, the lowest score shown, the diversity step, the second opinion,
+   and that a work which IMDb lists twice takes one place only.
 3. **The current list.** Coverage, diversity and novelty of what is in the scored database.
 
 The saved model is never evaluated: it was fitted on every rating, so its answers for rated

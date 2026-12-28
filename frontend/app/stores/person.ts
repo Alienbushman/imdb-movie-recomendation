@@ -69,8 +69,10 @@ export const usePersonStore = defineStore('person', () => {
 
   function handleDismissed(imdbId: string) {
     if (!personResults.value) return
+    // The other entry of the same work, if IMDb has one, must not take its place
+    const work = personResults.value.results.find(r => r.imdb_id === imdbId)?.work ?? imdbId
     personResults.value.results = personResults.value.results.filter(
-      r => r.imdb_id !== imdbId,
+      r => r.imdb_id !== imdbId && r.work !== work,
     )
   }
 

@@ -200,6 +200,10 @@ class PersonTitleResult(BaseModel):
     """A scored title from the Browse by Person results."""
 
     imdb_id: str
+    work: str = Field(
+        description="Titles with the same value are entries that IMDB has of one work. Show one "
+        "of them, if possible the one whose ID this is."
+    )
     title: str
     year: int | None = None
     title_type: str
@@ -223,7 +227,7 @@ class PersonTitleResult(BaseModel):
     )
     is_rated: bool = Field(
         default=False,
-        description="True if this title is in the user's rated watchlist.",
+        description="True if the user rated this title or another entry that IMDB has of it.",
     )
 
 
@@ -233,7 +237,9 @@ class PersonTitlesResponse(BaseModel):
     name_id: str
     name: str
     primary_profession: str | None = None
-    total: int = Field(description="Total matching titles before limit is applied.")
+    total: int = Field(
+        description="Total matching titles before limit is applied. A work counts once."
+    )
     results: list[PersonTitleResult]
 
 

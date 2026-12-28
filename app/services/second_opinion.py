@@ -15,6 +15,7 @@ import logging
 from collections.abc import Sequence
 
 from app.core.config import PROJECT_ROOT, get_settings
+from app.services.double_entries import WORKS
 
 logger = logging.getLogger(__name__)
 
@@ -62,6 +63,11 @@ def _read() -> dict[str, float]:
         logger.info("Second opinion: %d titles", len(ratings))
     else:
         logger.warning("Second opinion: %s has no usable row (imdb_id,rating,pick)", PATH)
+    # The question names a work once, so the answer holds for all entries that IMDb has of it.
+    for work in WORKS:
+        answers = [ratings[entry] for entry in work if entry in ratings]
+        if answers:
+            ratings.update({entry: answers[0] for entry in work if entry not in ratings})
     return ratings
 
 

@@ -17,6 +17,7 @@ scoring; GET endpoints query the DB directly and do not call this module at serv
 
 import logging
 import time
+from itertools import islice
 from statistics import median
 
 from app.core.config import get_settings
@@ -30,6 +31,7 @@ from app.models.schemas import (
     SimilarToRef,
     TasteProfile,
 )
+from app.services.double_entries import once_each, work_of
 from app.services.features import candidate_to_features
 from app.services.model import (
     explain_predictions,
@@ -303,6 +305,7 @@ def _find_similar_rated(
         scored.append((score, rt, reasons))
 
     scored.sort(reverse=True, key=lambda x: x[0])
+    once = once_each((x for x in scored if x[0] > 0), lambda x: x[1].imdb_id)
     return [
         SimilarToRef(
             imdb_id=rt.imdb_id,
@@ -312,8 +315,7 @@ def _find_similar_rated(
             user_rating=int(rt.user_rating) if rt.user_rating is not None else None,
             reasons=reasons,
         )
-        for sim, rt, reasons in scored[:top_k]
-        if sim > 0
+        for _, rt, reasons in islice(once, top_k)
     ]
 
 
@@ -615,8 +617,10 @@ def build_recommendations_from_scored(
         for (cand, _, _), contribs in zip(shap_pool, shap_contribs_pool):
             shap_by_id[cand.imdb_id] = contribs
 
+    excluded_works = {work_of(imdb_id) for imdb_id in excluded_ids}
     for candidate, fv, score in filtered:
-        if candidate.imdb_id in excluded_ids:
+        work = work_of(candidate.imdb_id)
+        if work in excluded_works:
             continue
         if score < min_score:
             continue
@@ -652,14 +656,16 @@ def build_recommendations_from_scored(
         # Categorize: anime first (it overlaps with movies/series). Anime that no longer
         # fits its own list is dropped, not moved to the other two.
         if candidate.is_anime:
-            if len(anime) < max_anime:
-                anime.append(rec)
+            listed, room = anime, max_anime
         elif candidate.title_type in cat_cfg.get("movie", {}).title_types:
-            if len(movies) < max_movies:
-                movies.append(rec)
+            listed, room = movies, max_movies
         elif candidate.title_type in cat_cfg.get("series", {}).title_types:
-            if len(series) < max_series:
-                series.append(rec)
+            listed, room = series, max_series
+        else:
+            continue
+        # A work that IMDb lists twice stands in a list once, as it does on a page load
+        if len(listed) < room and all(work_of(other.imdb_id) != work for other in listed):
+            listed.append(rec)
 
         # Early termination when all categories are full
         if len(movies) >= max_movies and len(series) >= max_series and len(anime) >= max_anime:

@@ -259,6 +259,7 @@ def titles_by_person(
     results = [
         PersonTitleResult(
             imdb_id=row["imdb_id"],
+            work=row["work"],
             title=row["title"],
             year=row["year"],
             title_type=row["title_type"],

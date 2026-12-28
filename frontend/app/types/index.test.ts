@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { toPersonCardItem } from './index'
+import { onePerWork, toPersonCardItem } from './index'
 import type { PersonTitleResult } from './index'
 
 const film: PersonTitleResult = {
@@ -25,5 +25,22 @@ describe('toPersonCardItem', () => {
 
   it('shows no language if none is known', () => {
     expect(toPersonCardItem({ ...film, language: null }).language).toBeNull()
+  })
+})
+
+describe('onePerWork', () => {
+  const entry = (imdb_id: string, work?: string): PersonTitleResult => ({ ...film, imdb_id, work })
+  const left = (...titles: PersonTitleResult[]) => onePerWork(titles).map(t => t.imdb_id)
+
+  it('keeps the entry that gives the work its ID, wherever it stands', () => {
+    expect(left(entry('tt2', 'tt1'), entry('tt9', 'tt9'), entry('tt1', 'tt1'))).toEqual(['tt9', 'tt1'])
+  })
+
+  it('keeps the first of the others if the filters took that one out', () => {
+    expect(left(entry('tt3', 'tt1'), entry('tt2', 'tt1'), entry('tt9', 'tt9'))).toEqual(['tt3', 'tt9'])
+  })
+
+  it('keeps every title of a server that does not tell the works', () => {
+    expect(left(entry('tt1'), entry('tt2'))).toEqual(['tt1', 'tt2'])
   })
 })

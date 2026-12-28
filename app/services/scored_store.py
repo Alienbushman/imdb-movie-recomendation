@@ -34,6 +34,7 @@ from pathlib import Path
 from app.core.config import PROJECT_ROOT, get_settings
 from app.models.schemas import CandidateTitle, RecommendationFilters
 from app.services import original_languages
+from app.services.double_entries import work_of
 
 logger = logging.getLogger(__name__)
 
@@ -685,6 +686,7 @@ def query_candidates(
         anime_only: if True, only anime (the anime category).
         exclude_anime: if True, no anime (the movie and series categories).
         dismissed_ids: IDs to exclude — applied in SQL for small sets, Python for large.
+            Their works are left out under every entry that IMDb has (double_entries.py).
     """
     conn = _connect()
     try:
@@ -756,8 +758,8 @@ def _first_matches(
     top_n: int,
     columns: set[str],
 ) -> list[tuple[CandidateTitle, float]]:
-    """The first ``top_n`` rows that also pass the filters SQL cannot apply."""
-    large_dismissed = dismissed_ids if len(dismissed_ids) > 500 else set()
+    """The first ``top_n`` rows that also pass the filters SQL cannot apply, one per work."""
+    listed = {work_of(imdb_id) for imdb_id in dismissed_ids}
     results: list[tuple[CandidateTitle, float]] = []
 
     keyword_incl_lower = (
@@ -772,7 +774,8 @@ def _first_matches(
     for row in rows:
         if len(results) >= top_n:
             break
-        if large_dismissed and row["imdb_id"] in large_dismissed:
+        work = work_of(row["imdb_id"])
+        if work in listed:
             continue
 
         genres = json.loads(row["genres"])
@@ -822,6 +825,7 @@ def _first_matches(
             rank_score=row["rank_score"] if "rank_score" in columns else None,
             second_opinion=row["second_opinion"] if "second_opinion" in columns else None,
         )
+        listed.add(work)
         results.append((candidate, row["predicted_score"]))
 
     return results
@@ -860,14 +864,21 @@ def query_titles_by_person(
     UNIONs scored candidates (unrated) with rated titles so both appear.
     Rows include display columns plus `roles_csv` and `is_rated`.
     Results are ordered by predicted_score DESC.
+
+    If IMDb lists a work twice, both entries come, with the same ``work``: the page still filters
+    by genre, language and role, and only then drops one of them. The count is of works.
+    The other entries of a rated work count as rated, too, also if the rated one is not here.
     """
     db = _db_path()
     if not db.exists():
         return 0, []
     conn = _connect()
     try:
-        # Build filter fragments for each UNION branch
-        sc_where: list[str] = ["tp.name_id = ?"]
+        # Build filter fragments for each UNION branch. A rated title only comes from the second.
+        sc_where: list[str] = [
+            "tp.name_id = ?",
+            "sc.imdb_id NOT IN (SELECT imdb_id FROM rated_titles)",
+        ]
         sc_params: list = [name_id]
         rt_where: list[str] = ["tp.name_id = ?"]
         rt_params: list = [name_id]
@@ -934,24 +945,34 @@ def query_titles_by_person(
             WHERE {rt_where_clause}
             GROUP BY rt.imdb_id
         """
-        all_params = sc_params + rt_params
-
-        total_row = conn.execute(f"SELECT COUNT(*) FROM ({union_sql})", all_params).fetchone()
-        total = total_row[0] if total_row else 0
-
         rows = conn.execute(
-            f"SELECT * FROM ({union_sql}) ORDER BY predicted_score DESC LIMIT ?",
-            all_params + [limit],
+            f"SELECT * FROM ({union_sql}) ORDER BY predicted_score DESC", sc_params + rt_params
         ).fetchall()
+        ratings = dict(conn.execute("SELECT imdb_id, user_rating FROM rated_titles").fetchall())
     except sqlite3.OperationalError:
         return 0, []
     finally:
         conn.close()
 
-    # Exclusion is all in SQL now (json_each, scored branch only). The old
-    # post-filter here also dropped rated rows once the set passed 500, and the
-    # seen-ID ledger is exactly the rated IDs, so it emptied the rated half.
-    return total, [dict(row) for row in rows]
+    # The dismissed IDs are out already (json_each, scored branch only), the other entries of
+    # their works follow here. Rated rows must stay: the seen-ID ledger is exactly the rated IDs.
+    rated_here = {work_of(row["imdb_id"]): row["imdb_id"] for row in rows if row["is_rated"]}
+    rating_of = {work_of(imdb_id): rating for imdb_id, rating in ratings.items()}
+    dismissed = {work_of(imdb_id) for imdb_id in dismissed_ids or ()}
+    titles = []
+    for title in map(dict, rows):
+        work = work_of(title["imdb_id"])
+        if title["is_rated"]:
+            title["work"] = title["imdb_id"]
+        else:
+            title["work"] = rated_here.get(work, work)
+            if work in rating_of:
+                title |= {"is_rated": 1, "predicted_score": rating_of[work]}
+            elif work in dismissed:
+                continue
+        titles.append(title)
+    titles.sort(key=lambda title: title["predicted_score"], reverse=True)
+    return len({title["work"] for title in titles}), titles[:limit]
 
 
 def write_people(

@@ -28,6 +28,7 @@ from app.models.schemas import (
     SimilarResponse,
     SimilarTitle,
 )
+from app.services.double_entries import once_each, work_of
 from app.services.scored_store import (
     get_title_by_id,
     has_scored_results,
@@ -278,10 +279,12 @@ def find_similar(
     # Build set of rated IDs for is_rated tagging
     # The ledger as well as this process's titles, so a title rated before
     # IMDB's 2250-entry window counts as rated here too.
+    from app.services.dismissed import get_dismissed_ids
     from app.services.ingest import load_seen_ledger
 
     rated_titles_list = _state.get("titles") or []
     rated_ids = {rt.imdb_id for rt in rated_titles_list} | load_seen_ledger()
+    rated_works = {work_of(rated_id) for rated_id in rated_ids}
 
     # Query all candidates
     rows = query_all_candidates_lightweight(filters)
@@ -336,11 +339,12 @@ def find_similar(
 
     # Apply seen/unseen filter
     if include_rated is True:
-        scored = [(s, r) for s, r in scored if r["imdb_id"] in rated_ids]
+        scored = [(s, r) for s, r in scored if work_of(r["imdb_id"]) in rated_works]
     elif include_rated is False:
-        scored = [(s, r) for s, r in scored if r["imdb_id"] not in rated_ids]
+        scored = [(s, r) for s, r in scored if work_of(r["imdb_id"]) not in rated_works]
 
-    total_candidates = len(scored)
+    dismissed = (i for i in get_dismissed_ids() if work_of(i) not in rated_works)
+    scored = list(once_each(scored, lambda x: x[1]["imdb_id"], taken=[imdb_id, *dismissed]))
 
     # Build results
     results: list[SimilarTitle] = []
@@ -379,7 +383,7 @@ def find_similar(
                 imdb_url=f"https://www.imdb.com/title/{row['imdb_id']}",
                 num_votes=row["num_votes"],
                 country_code=row["country_code"],
-                is_rated=row["imdb_id"] in rated_ids,
+                is_rated=work_of(row["imdb_id"]) in rated_works,
             )
         )
 
@@ -387,5 +391,5 @@ def find_similar(
         seed_title=seed_title,
         seed_imdb_id=imdb_id,
         results=results,
-        total_candidates=total_candidates,
+        total_candidates=len(scored),
     )
